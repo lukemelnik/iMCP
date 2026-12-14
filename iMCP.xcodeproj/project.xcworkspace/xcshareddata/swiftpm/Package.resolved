@@ -1,13 +1,12 @@
 {
-  "originHash" : "450ac4d8543f84390d057b51a87a83fcb32680354677e9c533e5baec6743b22b",
+  "originHash" : "0182b3439916fac2cc8f04a0470de71bff86a9c61b1bb7bfd9000e6a697b6f0b",
   "pins" : [
     {
       "identity" : "envelope",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/mattt/Envelope",
+      "location" : "https://github.com/lukemelnik/Envelope",
       "state" : {
-        "revision" : "edccf6c528e94ffcadf678faff50f1e8b96c76e3",
-        "version" : "0.5.0"
+        "revision" : "5fcea3fafbc5b6017c6fa015638a5a158ba14942"
       }
     },
     {

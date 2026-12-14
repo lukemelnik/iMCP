@@ -129,6 +129,17 @@ final class MailIndexTests: XCTestCase {
         }
     }
 
+    func testSearchMatchesAnyRecipient() async throws {
+        let dave = try await call("mail_messages_search", ["recipient": "DAVE@"])
+        XCTAssertEqual(rowIDs(dave), [3, 1])
+
+        let erin = try await call("mail_messages_search", ["recipient": "erin", "sender": "alice"])
+        XCTAssertEqual(rowIDs(erin), [1])
+
+        let nobody = try await call("mail_messages_search", ["recipient": "zoe@example.com"])
+        XCTAssertEqual(rowIDs(nobody), [])
+    }
+
     func testSearchDateRangeIncludesStartAndExcludesEnd() async throws {
         let day = try await call(
             "mail_messages_search",
@@ -240,6 +251,50 @@ final class MailIndexTests: XCTestCase {
         )
         let headers = try XCTUnwrap(content["headers"]?.arrayValue)
         XCTAssertTrue(headers.contains(["name": "Subject", "value": "Quarterly budget"]))
+    }
+
+    func testReadReturnsTheHTMLVersionWhenAsked() async throws {
+        try fixture.writeMessage(
+            rowID: 1,
+            mime: """
+                Message-ID: <message-1@example.com>
+                Subject: Quarterly budget
+                MIME-Version: 1.0
+                Content-Type: multipart/alternative; boundary=a
+
+                --a
+                Content-Type: text/plain; charset=utf-8
+
+                This email is best viewed in HTML.
+                --a
+                Content-Type: text/html; charset=utf-8
+
+                <p>The budget meeting moved to Friday.</p>
+                --a--
+                """
+        )
+
+        let textResult = try await call("mail_messages_read", ["id": "V10:1:1"])
+        let text = try XCTUnwrap(textResult.objectValue)
+        XCTAssertEqual(text["text"], "This email is best viewed in HTML.")
+        XCTAssertEqual(text["encodingFormat"], "text/plain")
+        XCTAssertEqual(text["htmlAvailable"], true)
+
+        let htmlResult = try await call("mail_messages_read", ["id": "V10:1:1", "format": "html"])
+        let html = try XCTUnwrap(htmlResult.objectValue)
+        XCTAssertEqual(html["text"], "<p>The budget meeting moved to Friday.</p>")
+        XCTAssertEqual(html["encodingFormat"], "text/html")
+
+        try fixture.writeMessage(rowID: 2, mime: "Message-ID: <message-2@example.com>\n\nPlain only")
+        let plainResult = try await call("mail_messages_read", ["id": "V10:1:2"])
+        let plain = try XCTUnwrap(plainResult.objectValue)
+        XCTAssertEqual(plain["htmlAvailable"], false)
+        do {
+            _ = try await call("mail_messages_read", ["id": "V10:1:2", "format": "html"])
+            XCTFail("A message without HTML must fail when HTML is requested.")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("has no HTML body"))
+        }
     }
 
     func testReadReturnsTheTextOfAPartialMessage() async throws {
@@ -419,12 +474,20 @@ private final class MailFixture {
             CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT);
             CREATE TABLE addresses (ROWID INTEGER PRIMARY KEY, address TEXT);
             CREATE TABLE labels (message_id INTEGER, mailbox_id INTEGER);
+            CREATE TABLE recipients (ROWID INTEGER PRIMARY KEY, message INTEGER, address INTEGER, type INTEGER, position INTEGER);
             INSERT INTO mailboxes VALUES (1, 'imap://\(Self.accountID)/INBOX'), (2, 'imap://\(Self.accountID)/Archive');
             """
         )
         for row in Self.rows {
             try insert(row)
         }
+        // Message 1 goes to dave and erin, message 3 to dave only.
+        try execute(
+            """
+            INSERT INTO addresses VALUES (101, 'dave@example.com'), (102, 'Erin@Example.com');
+            INSERT INTO recipients (message, address, type, position) VALUES (1, 101, 0, 0), (1, 102, 1, 0), (3, 101, 0, 0);
+            """
+        )
     }
 
     deinit {

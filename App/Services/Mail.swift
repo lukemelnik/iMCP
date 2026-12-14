@@ -96,11 +96,14 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
         Tool(
             name: "mail_messages_search",
             description:
-                "Search local sender and subject metadata. Filters combine with AND; newest first. To get the next page, pass nextCursor as cursor with the same filters. Does not search bodies or download messages. Sync status is unknown; empty results do not prove the server mailbox is empty.",
+                "Search local sender, recipient and subject metadata. Filters combine with AND; newest first. To get the next page, pass nextCursor as cursor with the same filters. Does not search bodies or download messages. Sync status is unknown; empty results do not prove the server mailbox is empty.",
             inputSchema: .object(
                 properties: [
                     "sender": .string(
                         description: "Sender address substring"
+                    ),
+                    "recipient": .string(
+                        description: "Substring of any To, Cc or Bcc address"
                     ),
                     "subject": .string(
                         description: "Subject substring"
@@ -144,6 +147,7 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
 
             var request = Envelope.Message.FetchRequest()
             request.sender = try self.argument("sender", in: arguments, as: \.stringValue)
+            request.recipient = try self.argument("recipient", in: arguments, as: \.stringValue)
             request.subject = try self.argument("subject", in: arguments, as: \.stringValue)
             if let mailbox = arguments["mailbox"], !mailbox.isNull {
                 request.mailboxID = try self.mailboxID(from: mailbox)
@@ -182,12 +186,17 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
         Tool(
             name: "mail_messages_read",
             description:
-                "Read local MIME content by a returned message identifier. HTML is returned as labeled data; remote content is never loaded. Attachments are listed without their content; isStoredSeparately marks parts that Mail keeps outside the message file.",
+                "Read local MIME content by a returned message identifier. Returns the plain-text body when there is one; if htmlAvailable is true, read again with format \"html\" to get the HTML version, for example when the text only says to view the email in HTML. HTML is returned as labeled data; remote content is never loaded. Attachments are listed without their content; isStoredSeparately marks parts that Mail keeps outside the message file.",
             inputSchema: .object(
                 properties: [
                     "id": .string(
                         description: "Message identifier from mail_messages_search"
-                    )
+                    ),
+                    "format": .string(
+                        description: "Which body to return: text (default) or html",
+                        default: .string("text"),
+                        enum: [.string("text"), .string("html")]
+                    ),
                 ],
                 required: ["id"],
                 additionalProperties: false
@@ -203,6 +212,10 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
             else {
                 throw MailError.invalidArgument("id must be an identifier from mail_messages_search")
             }
+            let format = try self.argument("format", in: arguments, as: \.stringValue) ?? "text"
+            guard ["text", "html"].contains(format) else {
+                throw MailError.invalidArgument("format must be text or html")
+            }
 
             // The store closes its database connection before it reads the message file.
             let content = try await self.withStore { store in
@@ -210,7 +223,7 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
                     try Envelope.Content(emlx: file.data, expectedMessageID: file.message.messageID)
                 }
             }
-            return content.value(for: identifier)
+            return try content.value(for: identifier, prefersHTML: format == "html")
         }
 
         Tool(
@@ -528,14 +541,27 @@ extension Envelope.Message {
 
 extension Envelope.Content {
     /// The content as a JSON object for tool output.
-    func value(for identifier: Envelope.Message.Identifier) -> Value {
-        [
+    /// - Parameter prefersHTML: Whether to return the HTML body instead of the plain-text one.
+    /// - Throws: ``MailError/invalidArgument(_:)`` when HTML is requested and the message has none.
+    func value(for identifier: Envelope.Message.Identifier, prefersHTML: Bool = false) throws -> Value {
+        let text: String
+        let format: String
+        if prefersHTML {
+            guard let html else {
+                throw MailError.invalidArgument("the message has no HTML body; read it with format text")
+            }
+            (text, format) = (html, "text/html")
+        } else {
+            (text, format) = (body, mediaType)
+        }
+        return [
             "@context": "https://schema.org",
             "@type": "EmailMessage",
             "@id": .string(identifier.description),
             "headers": .array(headers.map { ["name": .string($0.name), "value": .string($0.value)] }),
-            "text": .string(body),
-            "encodingFormat": .string(mediaType),
+            "text": .string(text),
+            "encodingFormat": .string(format),
+            "htmlAvailable": .bool(html != nil),
             "attachment": .array(attachments.map(\.value)),
         ]
     }
