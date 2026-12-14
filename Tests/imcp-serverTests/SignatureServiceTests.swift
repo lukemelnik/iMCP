@@ -91,7 +91,7 @@ final class SignatureServiceTests: XCTestCase {
         }
         XCTAssertEqual(
             CodeRequirement.releaseSignatureService,
-            #"anchor apple generic and identifier "co.dododo.iMCP.SignatureService" and certificate leaf[subject.OU] = "TTY35UM57S""#
+            #"anchor apple generic and identifier "com.lukemelnik.iMCP.SignatureService" and certificate leaf[subject.OU] = "YZ342Q7QF3""#
         )
         XCTAssertEqual(SignatureService.bundleIdentifier, CodeRequirement.signatureServiceSigningIdentifier)
     }

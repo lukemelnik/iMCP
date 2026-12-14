@@ -23,6 +23,8 @@
 	<array>
 		<string>_imcp-helper._tcp</string>
 	</array>
+	<key>SUEnableAutomaticChecks</key>
+	<false/>
 	<key>SUEnableInstallerLauncherService</key>
 	<true/>
 	<key>SUFeedURL</key>

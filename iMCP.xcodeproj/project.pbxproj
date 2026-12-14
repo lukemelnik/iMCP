@@ -1220,7 +1220,7 @@
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 15.1;
 				MARKETING_VERSION = 1.9.1;
-				PRODUCT_BUNDLE_IDENTIFIER = co.dododo.iMCP;
+				PRODUCT_BUNDLE_IDENTIFIER = com.lukemelnik.iMCP;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SDKROOT = auto;
@@ -1292,7 +1292,7 @@
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 15.1;
 				MARKETING_VERSION = 1.9.1;
-				PRODUCT_BUNDLE_IDENTIFIER = co.dododo.iMCP;
+				PRODUCT_BUNDLE_IDENTIFIER = com.lukemelnik.iMCP;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SDKROOT = auto;
@@ -1351,7 +1351,7 @@
 				INFOPLIST_FILE = SignatureService/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 15.1;
 				MARKETING_VERSION = 1.9.1;
-				PRODUCT_BUNDLE_IDENTIFIER = co.dododo.iMCP.SignatureService;
+				PRODUCT_BUNDLE_IDENTIFIER = com.lukemelnik.iMCP.SignatureService;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
@@ -1372,7 +1372,7 @@
 				INFOPLIST_FILE = SignatureService/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 15.1;
 				MARKETING_VERSION = 1.9.1;
-				PRODUCT_BUNDLE_IDENTIFIER = co.dododo.iMCP.SignatureService;
+				PRODUCT_BUNDLE_IDENTIFIER = com.lukemelnik.iMCP.SignatureService;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
