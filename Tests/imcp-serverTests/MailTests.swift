@@ -166,6 +166,57 @@ final class MailIndexTests: XCTestCase {
         XCTAssertEqual(runner.calls, [])
     }
 
+    func testReplyDraftUsesTheAddressTheMessageWasSentTo() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try fixture.writeMessage(
+            rowID: 1,
+            mime:
+                "Message-ID: <message-1@example.com>\nFrom: Bob <bob@example.com>\nTo: Me <Me@example.com>\nContent-Type: text/plain\n\nHello"
+        )
+        runner.answer("done\nme@example.com,work@example.com\n\u{FFFC}\nHello\rAre you free?")
+        _ = try await call("mail_reply_draft", ["id": "V10:1:1", "body": "Yes."])
+        _ = try await call(
+            "mail_reply_draft",
+            ["id": "V10:1:1", "body": "Yes.", "from": "Work@example.com", "replyAll": true]
+        )
+        await assertFails(
+            "mail_reply_draft",
+            ["id": "V10:1:1", "body": "Yes.", "from": "other@example.com"],
+            with: .senderNotOwned("other@example.com", owned: ["me@example.com", "work@example.com"])
+        )
+
+        let names = runner.calls.map(\.name)
+        XCTAssertEqual(names, ["replyContext", "replyMessage", "replyContext", "replyMessage", "replyContext"])
+        let first = runner.calls[1].parameters
+        XCTAssertEqual(Array(first.suffix(2)), [.string("me@example.com"), .boolean(false)])
+        XCTAssertEqual(Array(runner.calls[3].parameters.suffix(2)), [.string("work@example.com"), .boolean(true)])
+        guard case .string(let text) = first[4] else { return XCTFail("The fifth parameter must be the text.") }
+        XCTAssertTrue(text.hasPrefix("Yes.\n\nOn "), text)
+        XCTAssertTrue(text.hasSuffix("Bob <bob@example.com> wrote:\n> Hello\n> Are you free?"), text)
+    }
+
+    func testReplyDraftRefusesAnUnclearSender() throws {
+        let owned = ["me@example.com", "work@example.com"]
+        for value in ["team@example.com", "me@example.com, work@example.com"] {
+            XCTAssertThrowsError(
+                try MailReply.sender(requested: nil, owned: owned, headers: [("To", value)])
+            ) { XCTAssertEqual($0 as? MailActionError, .senderUnclear(owned: owned)) }
+        }
+        // A longer address that contains an owned one is not a match.
+        XCTAssertThrowsError(
+            try MailReply.sender(requested: nil, owned: owned, headers: [("To", "not-me@example.com")])
+        )
+        XCTAssertEqual(
+            try MailReply.sender(
+                requested: nil,
+                owned: owned,
+                headers: [("To", "list@example.com"), ("Delivered-To", "work@example.com")]
+            ),
+            "work@example.com"
+        )
+    }
+
     func testMailboxLocations() {
         let gmail = MailScriptTarget.location(of: "imap://ACCOUNT/%5BGmail%5D/All%20Mail")
         XCTAssertEqual(gmail?.accountID, "ACCOUNT")

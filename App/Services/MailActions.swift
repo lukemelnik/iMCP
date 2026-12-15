@@ -69,7 +69,22 @@ enum MailActionScript {
         .init("archiveMessage", target.parameters + [.string(mailbox)])
     }
 
+    /// Reads the addresses that Mail can send from, and the text of the message.
+    static func replyContext(_ target: MailScriptTarget) -> NSAppleScript.Subroutine {
+        .init("replyContext", target.parameters)
+    }
+
+    static func reply(
+        _ target: MailScriptTarget,
+        text: String,
+        from sender: String,
+        toAll: Bool
+    ) -> NSAppleScript.Subroutine {
+        .init("replyMessage", target.parameters + [.string(text), .string(sender), .boolean(toAll)])
+    }
+
     /// Each handler returns `done`, or the name of the reason that it changed nothing.
+    /// The two reply handlers return more lines after `done`.
     static let source = """
         on findMessage(accountID, boxPath, rowText, messageID)
             tell application id "com.apple.mail"
@@ -116,6 +131,66 @@ enum MailActionScript {
                 end tell
             end timeout
         end archiveMessage
+
+        on joinItems(theItems)
+            set oldDelimiters to AppleScript's text item delimiters
+            set AppleScript's text item delimiters to ","
+            set joined to theItems as text
+            set AppleScript's text item delimiters to oldDelimiters
+            return joined
+        end joinItems
+
+        on replyContext(accountID, boxPath, rowText, messageID)
+            with timeout of 120 seconds
+                tell application id "com.apple.mail"
+                    set theMessage to my findMessage(accountID, boxPath, rowText, messageID)
+                    if theMessage is missing value then return "notFound"
+                    set owned to {}
+                    repeat with theAccount in (accounts whose enabled is true)
+                        set theAddresses to email addresses of theAccount
+                        if class of theAddresses is list then set owned to owned & theAddresses
+                    end repeat
+                    return "done" & linefeed & my joinItems(owned) & linefeed & (content of theMessage)
+                end tell
+            end timeout
+        end replyContext
+
+        on replyMessage(accountID, boxPath, rowText, messageID, replyText, senderAddress, toAll)
+            with timeout of 120 seconds
+                tell application id "com.apple.mail"
+                    set theMessage to my findMessage(accountID, boxPath, rowText, messageID)
+                    if theMessage is missing value then return "notFound"
+                    set senderText to senderAddress
+                    repeat with theAccount in (accounts whose enabled is true)
+                        set theAddresses to email addresses of theAccount
+                        if class of theAddresses is list and theAddresses contains senderAddress then
+                            set theName to full name of theAccount
+                            if theName is not missing value and theName is not "" then set senderText to theName & " <" & senderAddress & ">"
+                            exit repeat
+                        end if
+                    end repeat
+                    set theReply to reply theMessage opening window no reply to all toAll
+                    try
+                        set content of theReply to replyText
+                        set sender of theReply to senderText
+                        if (sender of theReply) does not contain senderAddress then
+                            close theReply saving no
+                            return "wrongSender"
+                        end if
+                        set recipientList to my joinItems(address of every recipient of theReply)
+                        save theReply
+                        delay 2
+                        close theReply saving yes
+                    on error errorText number errorNumber
+                        try
+                            close theReply saving no
+                        end try
+                        error errorText number errorNumber
+                    end try
+                    return "done" & linefeed & recipientList
+                end tell
+            end timeout
+        end replyMessage
         """
 }
 
@@ -130,6 +205,10 @@ enum MailActionError: LocalizedError, CustomStringConvertible, Equatable {
     case noArchive
     case alreadyInTrash
     case noTrash
+    case senderNotOwned(String, owned: [String])
+    case senderUnclear(owned: [String])
+    case wrongSender
+    case replyTimedOut
 
     var description: String { localizedDescription }
 
@@ -159,6 +238,17 @@ enum MailActionError: LocalizedError, CustomStringConvertible, Equatable {
         case .noTrash:
             return
                 "Nothing was changed: this account does not move deleted messages to Trash, so deleting could be permanent."
+        case .senderNotOwned(let sender, let owned):
+            return
+                "No draft was saved: Mail has no account that sends from \(sender). It can send from: \(owned.joined(separator: ", "))."
+        case .senderUnclear(let owned):
+            return
+                "No draft was saved: the message does not show which address to reply from. Ask the user, then pass it as from. Mail can send from: \(owned.joined(separator: ", "))."
+        case .wrongSender:
+            return "No draft was saved: Mail did not accept the sender address."
+        case .replyTimedOut:
+            return
+                "Mail did not answer in time, so the outcome is unknown: the draft may still be saved. Ask the user to check Drafts in Mail before you try again."
         }
     }
 }
@@ -263,6 +353,83 @@ extension MailService {
             }
             return Self.actionValue(id, "Moved from the inbox to \(archive).")
         }
+
+        Tool(
+            name: "mail_reply_draft",
+            description:
+                "Save a reply to an email as a draft in the Mail app, in the same thread, with the original quoted below. Never sends: the user reviews the draft and sends it. Each call saves another draft. Tell the user the sender and recipients from the result.",
+            inputSchema: .object(
+                properties: [
+                    "id": .string(description: "Message identifier from mail_messages_search"),
+                    "body": .string(
+                        description: "Plain-text reply, with any sign-off. Do not include the original message."
+                    ),
+                    "from": .string(
+                        description:
+                            "Address to reply from, when the user names one. If omitted, uses the user's address that the email was sent to, or fails if that is unclear."
+                    ),
+                    "replyAll": .boolean(
+                        description: "true to reply to all recipients, false to reply only to the sender",
+                        default: false
+                    ),
+                ],
+                required: ["id", "body"],
+                additionalProperties: false
+            ),
+            annotations: .init(
+                title: "Save Reply Draft",
+                readOnlyHint: false,
+                destructiveHint: false,
+                openWorldHint: true
+            )
+        ) { arguments in
+            let id = try Self.messageIdentifier(in: arguments)
+            guard let body = arguments["body"]?.stringValue,
+                !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { throw MailError.invalidArgument("body must be the text of the reply") }
+            let from = arguments["from"].flatMap { $0.isNull ? nil : $0 }
+            if let from, from.stringValue == nil { throw MailError.invalidArgument("from must be an address") }
+            let replyAll = arguments["replyAll"].flatMap { $0.isNull ? nil : $0 }
+            if let replyAll, replyAll.boolValue == nil {
+                throw MailError.invalidArgument("replyAll must be true or false")
+            }
+
+            let target = try await self.scriptTarget(for: id).home
+            let (record, content) = try await self.withStore { store in
+                (try await store.record(for: id), try await store.content(for: id))
+            }
+            let context = try await self.perform(MailActionScript.replyContext(target))
+                .split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+            let owned = (context.first ?? "").split(separator: ",").map(String.init)
+            let sender = try MailReply.sender(
+                requested: from?.stringValue,
+                owned: owned,
+                headers: content.headers.map { ($0.name, $0.value) }
+            )
+            let text = MailReply.text(
+                body: body,
+                original: context.count > 1 ? String(context[1]) : "",
+                author: content.headers.first { $0.name.lowercased() == "from" }?.value ?? record.sender,
+                date: record.date
+            )
+            let recipients: String
+            do {
+                recipients = try await self.perform(
+                    MailActionScript.reply(target, text: text, from: sender, toAll: replyAll?.boolValue ?? false)
+                )
+            } catch MailActionError.timedOut {
+                throw MailActionError.replyTimedOut
+            }
+            let result: Value = [
+                "@context": "https://schema.org",
+                "@type": "ReplyAction",
+                "object": .string(id.description),
+                "sender": .string(sender),
+                "recipient": .array(recipients.split(separator: ",").map { .string(String($0)) }),
+                "description": "Saved in Drafts in Mail. Not sent.",
+            ]
+            return result
+        }
     }
 
     /// Returns the path of an account's archive mailbox, given the paths of all its mailboxes.
@@ -301,12 +468,17 @@ extension MailService {
         return (home, paths)
     }
 
-    private func perform(_ subroutine: NSAppleScript.Subroutine) async throws {
-        switch try await scriptRunner.run(subroutine) {
-        case "done": return
+    /// Runs a handler and returns what follows the line `done` in its answer.
+    @discardableResult
+    private func perform(_ subroutine: NSAppleScript.Subroutine) async throws -> String {
+        let answer = try await scriptRunner.run(subroutine)
+        if answer.hasPrefix("done\n") { return String(answer.dropFirst(5)) }
+        switch answer {
+        case "done": return ""
         case "notFound": throw MailActionError.notFound
         case "alreadyInTrash": throw MailActionError.alreadyInTrash
         case "noTrash": throw MailActionError.noTrash
+        case "wrongSender": throw MailActionError.wrongSender
         default: throw MailActionError.scriptFailed("Mail returned an unexpected answer")
         }
     }
@@ -318,5 +490,53 @@ extension MailService {
             "object": .string(id.description),
             "description": .string(description),
         ]
+    }
+}
+
+/// The parts of a reply that do not depend on the Mail app.
+enum MailReply {
+    /// Returns the address to reply from: the requested one, or the one that the message was sent to.
+    static func sender(
+        requested: String?,
+        owned: [String],
+        headers: [(name: String, value: String)]
+    ) throws -> String {
+        if let requested {
+            let requested = requested.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let match = owned.first(where: { $0.lowercased() == requested.lowercased() }) else {
+                throw MailActionError.senderNotOwned(requested, owned: owned)
+            }
+            return match
+        }
+        // The visible recipients decide. A message that hides them, such as a Bcc, can still name its delivery address.
+        for names in [["to", "cc"], ["delivered-to", "x-original-to"]] {
+            let addressed = Set(
+                headers.filter { names.contains($0.name.lowercased()) }.flatMap { addresses(in: $0.value) }
+            )
+            let matches = owned.filter { addressed.contains($0.lowercased()) }
+            if matches.count == 1 { return matches[0] }
+            if matches.count > 1 { break }
+        }
+        throw MailActionError.senderUnclear(owned: owned)
+    }
+
+    /// Returns the reply with the original quoted below it.
+    static func text(body: String, original: String, author: String?, date: Date) -> String {
+        let reply = lines(body.trimmingCharacters(in: .newlines)).joined(separator: "\n")
+        // Mail's text has an object replacement character in place of each image.
+        let original = original.replacingOccurrences(of: "\u{FFFC}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !original.isEmpty else { return reply }
+        let day = date.formatted(date: .abbreviated, time: .shortened)
+        let quote = lines(original).map { $0.hasPrefix(">") ? ">\($0)" : "> \($0)" }.joined(separator: "\n")
+        return "\(reply)\n\nOn \(day), \(author ?? "the sender") wrote:\n\(quote)"
+    }
+
+    private static func lines(_ text: String) -> [String] {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    }
+
+    private static func addresses(in header: String) -> [String] {
+        header.lowercased().split { "<>,;\"() \t\r\n".contains($0) }.filter { $0.contains("@") }.map(String.init)
     }
 }
