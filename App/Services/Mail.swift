@@ -8,6 +8,8 @@ private let defaultMailDirectoryURL = FileManager.userHomeDirectoryURL.appending
 private let mailDirectoryBookmarkKey = "me.mattt.iMCP.mailDirectoryBookmark"
 private let defaultLimit = 30
 private let maximumLimit = 100
+private let defaultAttachmentMaxBytes = 25 * 1024 * 1024
+private let maxAttachmentMaxBytes = 100 * 1024 * 1024
 
 final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
     static let shared = MailService()
@@ -194,7 +196,7 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
         Tool(
             name: "mail_messages_read",
             description:
-                "Read local MIME content by a returned message identifier. Returns the plain-text body when there is one; if htmlAvailable is true, read again with format \"html\" to get the HTML version, for example when the text only says to view the email in HTML. HTML is returned as labeled data; remote content is never loaded. Attachments are listed without their content; isStoredSeparately marks parts that Mail keeps outside the message file.",
+                "Read local MIME content by a returned message identifier. Returns the plain-text body when there is one; if htmlAvailable is true, read again with format \"html\" to get the HTML version, for example when the text only says to view the email in HTML. HTML is returned as labeled data; remote content is never loaded. Attachments are listed without their content; read one with mail_attachment_read and its @id.",
             inputSchema: .object(
                 properties: [
                     "id": .string(
@@ -232,6 +234,53 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
                 }
             }
             return try content.value(for: identifier, prefersHTML: format == "html")
+        }
+
+        Tool(
+            name: "mail_attachment_read",
+            description:
+                "Read one attachment of an email, by the @id that mail_messages_read lists for it: the file, base64-encoded, with its name, type and size",
+            inputSchema: .object(
+                properties: [
+                    "id": .string(description: "The attachment @id from mail_messages_read"),
+                    "maxBytes": .integer(
+                        description: "Refuse files larger than this",
+                        default: .int(defaultAttachmentMaxBytes),
+                        minimum: 1,
+                        maximum: maxAttachmentMaxBytes
+                    ),
+                ],
+                required: ["id"],
+                additionalProperties: false
+            ),
+            annotations: .init(
+                title: "Read Mail Attachment",
+                readOnlyHint: true,
+                openWorldHint: false
+            )
+        ) { arguments in
+            guard let id = try self.argument("id", in: arguments, as: \.stringValue),
+                let reference = Self.attachmentReference(id)
+            else {
+                throw MailError.invalidArgument("id must be an attachment @id from mail_messages_read")
+            }
+            let maxBytes = try self.argument("maxBytes", in: arguments, as: \.intValue) ?? defaultAttachmentMaxBytes
+            guard (1 ... maxAttachmentMaxBytes).contains(maxBytes) else {
+                throw MailError.invalidArgument("maxBytes must be 1 through \(maxAttachmentMaxBytes)")
+            }
+            let attachment = try await self.withStore { store in
+                try await store.attachment(for: reference.message, at: reference.index, maximumSize: maxBytes)
+            }
+            var value: [String: Value] = [
+                "@type": "MediaObject",
+                "@id": .string(id),
+                "encodingFormat": .string(attachment.mediaType),
+                "contentSize": .int(attachment.data.count),
+                "encoding": "base64",
+                "content": .string(attachment.data.base64EncodedString()),
+            ]
+            if let name = attachment.filename { value["name"] = .string(name) }
+            return value
         }
 
         Tool(
@@ -570,15 +619,37 @@ extension Envelope.Content {
             "text": .string(text),
             "encodingFormat": .string(format),
             "htmlAvailable": .bool(html != nil),
-            "attachment": .array(attachments.map(\.value)),
+            "attachment": .array(
+                attachments.enumerated().map { index, attachment in
+                    attachment.value(id: MailService.attachmentID(message: identifier, index: index))
+                }
+            ),
         ]
+    }
+}
+
+extension MailService {
+    /// Returns the @id of an attachment: the message identifier, `#`, and the attachment's index.
+    static func attachmentID(message: Envelope.Message.Identifier, index: Int) -> String {
+        "\(message)#\(index)"
+    }
+
+    /// Splits an attachment @id into its message identifier and index.
+    static func attachmentReference(_ id: String) -> (message: Envelope.Message.Identifier, index: Int)? {
+        guard let separator = id.lastIndex(of: "#"),
+            let message = Envelope.Message.Identifier(String(id[..<separator])),
+            let index = Int(id[id.index(after: separator)...]), index >= 0
+        else { return nil }
+        return (message, index)
     }
 }
 
 extension Envelope.Content.Attachment {
     /// The attachment as a JSON object for tool output.
-    var value: Value {
+    /// - Parameter id: The @id that mail_attachment_read accepts.
+    func value(id: String) -> Value {
         [
+            "@id": .string(id),
             "name": filename.map(Value.string) ?? .null,
             "encodingFormat": .string(mediaType),
             "isStoredSeparately": .bool(isStoredSeparately),

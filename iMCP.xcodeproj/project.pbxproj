@@ -1448,7 +1448,7 @@
 			repositoryURL = "https://github.com/lukemelnik/Envelope";
 			requirement = {
 				kind = revision;
-				revision = d02174be781d0fe5e548ad4423c55f3639d95bb6;
+				revision = 7d3ad521ca6f2fe08367cccc99dc47b951f23be7;
 			};
 		};
 		26120478122FBFCB2B073DE5 /* XCRemoteSwiftPackageReference "Sparkle" */ = {

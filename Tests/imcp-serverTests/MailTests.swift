@@ -247,10 +247,32 @@ final class MailIndexTests: XCTestCase {
         XCTAssertEqual(content["encodingFormat"], "text/plain")
         XCTAssertEqual(
             content["attachment"]?.arrayValue,
-            [["name": "budget.csv", "encodingFormat": "text/csv", "isStoredSeparately": false]]
+            [["@id": "V10:1:1#0", "name": "budget.csv", "encodingFormat": "text/csv", "isStoredSeparately": false]]
         )
         let headers = try XCTUnwrap(content["headers"]?.arrayValue)
         XCTAssertTrue(headers.contains(["name": "Subject", "value": "Quarterly budget"]))
+
+        let attachment = try await call("mail_attachment_read", ["id": "V10:1:1#0"])
+        let file = try XCTUnwrap(attachment.objectValue)
+        XCTAssertEqual(file["name"], "budget.csv")
+        XCTAssertEqual(file["encodingFormat"], "text/csv")
+        XCTAssertEqual(file["encoding"], "base64")
+        let bytes = try XCTUnwrap(file["content"]?.stringValue.flatMap { Data(base64Encoded: $0) })
+        XCTAssertEqual(String(decoding: bytes, as: UTF8.self), "item,amount")
+        XCTAssertEqual(file["contentSize"], .int(bytes.count))
+
+        for (arguments, message) in [
+            (["id": "V10:1:1"], "id must be an attachment @id"),
+            (["id": "V10:1:1#1"], "no attachment at that index"),
+            (["id": "V10:1:1#0", "maxBytes": 4], "larger than the limit"),
+        ] as [([String: Value], String)] {
+            do {
+                _ = try await call("mail_attachment_read", arguments)
+                XCTFail("\(arguments) must fail.")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains(message), "\(error)")
+            }
+        }
     }
 
     func testReadReturnsTheHTMLVersionWhenAsked() async throws {
@@ -342,8 +364,11 @@ final class MailIndexTests: XCTestCase {
         XCTAssertEqual(
             content["attachment"]?.arrayValue,
             [
-                ["name": .null, "encodingFormat": "image/png", "isStoredSeparately": true],
-                ["name": "budget.pdf", "encodingFormat": "application/pdf", "isStoredSeparately": true],
+                ["@id": "V10:1:1#0", "name": .null, "encodingFormat": "image/png", "isStoredSeparately": true],
+                [
+                    "@id": "V10:1:1#1", "name": "budget.pdf", "encodingFormat": "application/pdf",
+                    "isStoredSeparately": true,
+                ],
             ]
         )
     }
