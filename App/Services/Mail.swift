@@ -180,7 +180,15 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
             }
 
             let fetchRequest = request
-            return try await self.withStore { store in try await store.search(fetchRequest).value }
+            return try await self.withStore { store in
+                do {
+                    return try await store.search(fetchRequest).value
+                } catch Envelope.MailError.queryTimedOut {
+                    // After Mail has been idle, the first search can spend its time limit
+                    // reading the index from disk; one retry finds those pages cached.
+                    return try await store.search(fetchRequest).value
+                }
+            }
         }
 
         Tool(
