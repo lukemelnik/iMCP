@@ -234,11 +234,12 @@ While the switch is off, their rows are dimmed and show no switch.
 While it is on, a tool's own switch still turns that one tool off.
 
 Services that already had tools that make changes
-(Calendar, Contacts, Home, Mail, Music, Phone, Reminders and Shortcuts)
+(Calendar, Contacts, Home, Music, Phone, Reminders and Shortcuts)
 start with **Allow tools that make changes** on,
 so an update changes nothing for them.
 A service that gets such tools later
 can start with the switch off until you turn it on.
+Mail starts with it off too, because its tools can change the messages you already have.
 
 Sending something to another person needs one more step.
 Even with **Allow tools that make changes** on,
@@ -492,11 +493,20 @@ so mail that arrives between requests does not shift later pages.
 
 Search matches sender and subject metadata only.
 `mail_messages_read` can read the local content of a returned message.
-It lists attachments without their content.
+It lists attachments without their content,
+and `mail_attachment_read` returns the file of one attachment.
 When Mail stores a message's attachments or inline images in separate files,
 the message file keeps the text, and each of those attachments has
 `isStoredSeparately` set to `true`.
 Body search is not available, and these tools do not download messages.
+
+With **Allow tools that make changes** on,
+`mail_messages_mark`, `mail_messages_archive` and `mail_messages_trash` change a message through the Mail app.
+macOS asks you to let iMCP control Mail the first time.
+iMCP checks the message's Message-ID before it changes anything,
+and never deletes a message permanently.
+Gmail can take a few minutes to confirm a move to Trash, so search again to check it.
+If Mail does not answer in time, the change may still happen later.
 
 ### Connect to Claude Desktop
 

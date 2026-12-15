@@ -73,14 +73,18 @@ final class ServiceWritesTests: XCTestCase {
 
     func testShippedServicesClassifyTheirWriteTools() {
         XCTAssertEqual(MusicService.shared.writeToolNames, ["music_control"])
-        XCTAssertEqual(MailService.shared.writeToolNames, ["mail_compose"])
+        XCTAssertEqual(
+            MailService.shared.writeToolNames,
+            ["mail_compose", "mail_messages_mark", "mail_messages_trash", "mail_messages_archive"]
+        )
     }
 
     // MARK: - Defaults
 
     func testServicesThatAlreadyHadWritesStartWithThemOn() {
         XCTAssertTrue(MusicService.shared.writesEnabledByDefault)
-        XCTAssertTrue(MailService.shared.writesEnabledByDefault)
+        // Mail gained tools that change existing messages, so it starts off.
+        XCTAssertFalse(MailService.shared.writesEnabledByDefault)
         XCTAssertTrue(MusicService.shared.areWritesEnabled(defaults: defaults))
     }
 

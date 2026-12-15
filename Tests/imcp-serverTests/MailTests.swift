@@ -1,6 +1,7 @@
 import Foundation
 import Envelope
 import SQLite3
+import os
 import XCTest
 
 final class MailTests: XCTestCase {
@@ -73,15 +74,114 @@ final class MailTests: XCTestCase {
 final class MailIndexTests: XCTestCase {
     private var fixture: MailFixture!
     private var service: MailService!
+    private var runner: RecordingMailScriptRunner!
 
     override func setUpWithError() throws {
         fixture = try MailFixture()
-        service = MailService(mailDirectoryURL: fixture.root)
+        runner = RecordingMailScriptRunner()
+        service = MailService(mailDirectoryURL: fixture.root, scriptRunner: runner)
     }
 
     override func tearDown() {
         service = nil
         fixture = nil
+    }
+
+    private func writePlainMessage(rowID: Int64 = 1) throws {
+        try fixture.writeMessage(
+            rowID: rowID,
+            mime: "Message-ID: <message-\(rowID)@example.com>\nContent-Type: text/plain\n\nHello"
+        )
+    }
+
+    private func assertFails(
+        _ tool: String,
+        _ arguments: [String: Value],
+        with expected: MailActionError,
+        line: UInt = #line
+    ) async {
+        do {
+            _ = try await call(tool, arguments)
+            XCTFail("\(tool) must fail.", line: line)
+        } catch {
+            XCTAssertTrue(String(describing: error).contains(expected.localizedDescription), "\(error)", line: line)
+        }
+    }
+
+    func testActionsNameTheMessageByRowAndMessageID() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try writePlainMessage()
+        _ = try await call("mail_messages_mark", ["id": "V10:1:1", "isRead": false])
+        _ = try await call("mail_messages_trash", ["id": "V10:1:1"])
+        _ = try await call("mail_messages_archive", ["id": "V10:1:1"])
+
+        let target: [NSAppleScript.Subroutine.Parameter] = [
+            .string(MailFixture.accountID), .string("INBOX"), .string("1"), .string("message-1@example.com"),
+        ]
+        XCTAssertEqual(
+            runner.calls,
+            [
+                .init("markMessage", target + [.boolean(false)]),
+                .init("trashMessage", target),
+                .init("archiveMessage", target + [.string("Archive")]),
+            ]
+        )
+    }
+
+    func testActionsReportWhyNothingChanged() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try writePlainMessage()
+        runner.answer("notFound")
+        await assertFails("mail_messages_mark", ["id": "V10:1:1", "isRead": true], with: .notFound)
+        await assertFails("mail_messages_archive", ["id": "V10:1:1"], with: .notInInbox)
+        runner.answer("alreadyInTrash")
+        await assertFails("mail_messages_trash", ["id": "V10:1:1"], with: .alreadyInTrash)
+        runner.answer("noTrash")
+        await assertFails("mail_messages_trash", ["id": "V10:1:1"], with: .noTrash)
+    }
+
+    func testActionsSendNothingWithoutAConfirmedMessage() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        // The file at row 1 holds another message.
+        try fixture.writeMessage(rowID: 1, mime: "Message-ID: <other@example.com>\nContent-Type: text/plain\n\nHello")
+        for id in ["V10:1:1", "V10:1:99", "not an id"] {
+            do {
+                _ = try await call("mail_messages_trash", ["id": .string(id)])
+                XCTFail("\(id) must fail.")
+            } catch {}
+        }
+        XCTAssertEqual(runner.calls, [])
+    }
+
+    func testActionsAreOffUntilTurnedOn() async throws {
+        ServiceWrites.setEnabled(false, serviceID: service.serviceID)
+        try writePlainMessage()
+        do {
+            _ = try await call("mail_messages_trash", ["id": "V10:1:1"])
+            XCTFail("The tool must be off.")
+        } catch {}
+        XCTAssertEqual(runner.calls, [])
+    }
+
+    func testMailboxLocations() {
+        let gmail = MailScriptTarget.location(of: "imap://ACCOUNT/%5BGmail%5D/All%20Mail")
+        XCTAssertEqual(gmail?.accountID, "ACCOUNT")
+        XCTAssertEqual(gmail?.mailbox, "[Gmail]/All Mail")
+        XCTAssertNil(MailScriptTarget.location(of: "local://ACCOUNT/Outbox"))
+        XCTAssertNil(MailScriptTarget.location(of: nil))
+        XCTAssertEqual(MailService.archiveMailbox(in: ["INBOX", "Archive", "[Gmail]/All Mail"]), "[Gmail]/All Mail")
+        XCTAssertNil(MailService.archiveMailbox(in: ["INBOX"]))
+    }
+
+    func testActionScriptCompiles() throws {
+        var errorInfo: NSDictionary?
+        XCTAssertTrue(
+            try XCTUnwrap(NSAppleScript(source: MailActionScript.source)).compileAndReturnError(&errorInfo),
+            String(describing: errorInfo)
+        )
     }
 
     func testMailboxesListReadsTheIndexAndAccountMap() async throws {
@@ -400,6 +500,21 @@ final class MailIndexTests: XCTestCase {
     private func rowIDs(_ result: Value) -> [Int64] {
         (result.objectValue?["itemListElement"]?.arrayValue ?? []).compactMap {
             $0.objectValue?["@id"]?.stringValue.flatMap(Envelope.Message.Identifier.init)?.rowID
+        }
+    }
+}
+
+/// Records the calls to the Mail app and sends nothing.
+private final class RecordingMailScriptRunner: MailScriptRunning {
+    private let state = OSAllocatedUnfairLock(initialState: (calls: [NSAppleScript.Subroutine](), answer: "done"))
+    var calls: [NSAppleScript.Subroutine] { state.withLock { $0.calls } }
+
+    func answer(_ answer: String) { state.withLock { $0.answer = answer } }
+
+    func run(_ subroutine: NSAppleScript.Subroutine) async throws -> String {
+        state.withLock {
+            $0.calls.append(subroutine)
+            return $0.answer
         }
     }
 }
