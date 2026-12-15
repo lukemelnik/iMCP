@@ -83,8 +83,21 @@ enum MailActionScript {
         .init("replyMessage", target.parameters + [.string(text), .string(sender), .boolean(toAll)])
     }
 
+    /// Reads the addresses that Mail can send from.
+    static let senderAddresses = NSAppleScript.Subroutine("senderAddresses", [])
+
+    static func draft(_ draft: MailDraft, from sender: String) -> NSAppleScript.Subroutine {
+        .init(
+            "draftMessage",
+            [
+                .strings(draft.to), .strings(draft.cc), .strings(draft.bcc),
+                .string(draft.subject), .string(draft.body), .string(sender),
+            ]
+        )
+    }
+
     /// Each handler returns `done`, or the name of the reason that it changed nothing.
-    /// The two reply handlers return more lines after `done`.
+    /// The reply and draft handlers return more lines after `done`.
     static let source = """
         on findMessage(accountID, boxPath, rowText, messageID)
             tell application id "com.apple.mail"
@@ -140,17 +153,84 @@ enum MailActionScript {
             return joined
         end joinItems
 
+        on ownedAddresses()
+            tell application id "com.apple.mail"
+                set owned to {}
+                repeat with theAccount in (accounts whose enabled is true)
+                    set theAddresses to email addresses of theAccount
+                    if class of theAddresses is list then set owned to owned & theAddresses
+                end repeat
+                return my joinItems(owned)
+            end tell
+        end ownedAddresses
+
+        on senderAddresses()
+            with timeout of 120 seconds
+                return "done" & linefeed & my ownedAddresses()
+            end timeout
+        end senderAddresses
+
+        on discardDraft(theDraft)
+            tell application id "com.apple.mail"
+                try
+                    close theDraft saving no
+                end try
+            end tell
+        end discardDraft
+
+        on saveDraft(theDraft, senderAddress)
+            tell application id "com.apple.mail"
+                set senderText to senderAddress
+                repeat with theAccount in (accounts whose enabled is true)
+                    set theAddresses to email addresses of theAccount
+                    if class of theAddresses is list and theAddresses contains senderAddress then
+                        set theName to full name of theAccount
+                        if theName is not missing value and theName is not "" then set senderText to theName & " <" & senderAddress & ">"
+                        exit repeat
+                    end if
+                end repeat
+                set sender of theDraft to senderText
+                if (sender of theDraft) does not contain senderAddress then
+                    my discardDraft(theDraft)
+                    return "wrongSender"
+                end if
+                set recipientList to my joinItems(address of every recipient of theDraft)
+                save theDraft
+                delay 2
+                close theDraft saving yes
+                return "done" & linefeed & recipientList
+            end tell
+        end saveDraft
+
+        on draftMessage(toList, ccList, bccList, subjectText, bodyText, senderAddress)
+            with timeout of 120 seconds
+                tell application id "com.apple.mail"
+                    set theDraft to make new outgoing message with properties {visible:false, subject:subjectText, content:bodyText}
+                    try
+                        repeat with theAddress in toList
+                            make new to recipient at end of to recipients of theDraft with properties {address:(theAddress as text)}
+                        end repeat
+                        repeat with theAddress in ccList
+                            make new cc recipient at end of cc recipients of theDraft with properties {address:(theAddress as text)}
+                        end repeat
+                        repeat with theAddress in bccList
+                            make new bcc recipient at end of bcc recipients of theDraft with properties {address:(theAddress as text)}
+                        end repeat
+                        return my saveDraft(theDraft, senderAddress)
+                    on error errorText number errorNumber
+                        my discardDraft(theDraft)
+                        error errorText number errorNumber
+                    end try
+                end tell
+            end timeout
+        end draftMessage
+
         on replyContext(accountID, boxPath, rowText, messageID)
             with timeout of 120 seconds
                 tell application id "com.apple.mail"
                     set theMessage to my findMessage(accountID, boxPath, rowText, messageID)
                     if theMessage is missing value then return "notFound"
-                    set owned to {}
-                    repeat with theAccount in (accounts whose enabled is true)
-                        set theAddresses to email addresses of theAccount
-                        if class of theAddresses is list then set owned to owned & theAddresses
-                    end repeat
-                    return "done" & linefeed & my joinItems(owned) & linefeed & (content of theMessage)
+                    return "done" & linefeed & my ownedAddresses() & linefeed & (content of theMessage)
                 end tell
             end timeout
         end replyContext
@@ -160,34 +240,14 @@ enum MailActionScript {
                 tell application id "com.apple.mail"
                     set theMessage to my findMessage(accountID, boxPath, rowText, messageID)
                     if theMessage is missing value then return "notFound"
-                    set senderText to senderAddress
-                    repeat with theAccount in (accounts whose enabled is true)
-                        set theAddresses to email addresses of theAccount
-                        if class of theAddresses is list and theAddresses contains senderAddress then
-                            set theName to full name of theAccount
-                            if theName is not missing value and theName is not "" then set senderText to theName & " <" & senderAddress & ">"
-                            exit repeat
-                        end if
-                    end repeat
                     set theReply to reply theMessage opening window no reply to all toAll
                     try
                         set content of theReply to replyText
-                        set sender of theReply to senderText
-                        if (sender of theReply) does not contain senderAddress then
-                            close theReply saving no
-                            return "wrongSender"
-                        end if
-                        set recipientList to my joinItems(address of every recipient of theReply)
-                        save theReply
-                        delay 2
-                        close theReply saving yes
+                        return my saveDraft(theReply, senderAddress)
                     on error errorText number errorNumber
-                        try
-                            close theReply saving no
-                        end try
+                        my discardDraft(theReply)
                         error errorText number errorNumber
                     end try
-                    return "done" & linefeed & recipientList
                 end tell
             end timeout
         end replyMessage
@@ -208,7 +268,7 @@ enum MailActionError: LocalizedError, CustomStringConvertible, Equatable {
     case senderNotOwned(String, owned: [String])
     case senderUnclear(owned: [String])
     case wrongSender
-    case replyTimedOut
+    case draftTimedOut
 
     var description: String { localizedDescription }
 
@@ -243,10 +303,10 @@ enum MailActionError: LocalizedError, CustomStringConvertible, Equatable {
                 "No draft was saved: Mail has no account that sends from \(sender). It can send from: \(owned.joined(separator: ", "))."
         case .senderUnclear(let owned):
             return
-                "No draft was saved: the message does not show which address to reply from. Ask the user, then pass it as from. Mail can send from: \(owned.joined(separator: ", "))."
+                "No draft was saved: it is not clear which address to send from. Ask the user, then pass it as from. Mail can send from: \(owned.joined(separator: ", "))."
         case .wrongSender:
             return "No draft was saved: Mail did not accept the sender address."
-        case .replyTimedOut:
+        case .draftTimedOut:
             return
                 "Mail did not answer in time, so the outcome is unknown: the draft may still be saved. Ask the user to check Drafts in Mail before you try again."
         }
@@ -355,6 +415,47 @@ extension MailService {
         }
 
         Tool(
+            name: "mail_draft",
+            description:
+                "Save a new email as a draft in the Mail app, from the address that the user chooses. Never sends: the user reviews the draft and sends it. For a reply, use mail_reply_draft. A saved draft cannot be edited: to change one, save a new draft, then move the old one to Trash with mail_messages_trash. Tell the user the sender and recipients from the result.",
+            inputSchema: .object(
+                properties: [
+                    "to": .string(description: "Comma-separated recipient addresses"),
+                    "cc": .string(description: "Comma-separated CC addresses"),
+                    "bcc": .string(description: "Comma-separated BCC addresses"),
+                    "subject": .string(),
+                    "body": .string(description: "Plain-text body, with any sign-off"),
+                    "from": .string(
+                        description:
+                            "Address to send from. If the user did not name one, omit it: the error lists the addresses to choose from."
+                    ),
+                ],
+                required: ["to", "subject", "body"],
+                additionalProperties: false
+            ),
+            annotations: .init(
+                title: "Save Mail Draft",
+                readOnlyHint: false,
+                destructiveHint: false,
+                openWorldHint: true
+            )
+        ) { arguments in
+            let draft = try MailDraft(arguments)
+            let owned = try await self.perform(MailActionScript.senderAddresses)
+                .split(separator: ",").map(String.init)
+            let sender = try MailReply.sender(
+                requested: try MailDraft.text("from", in: arguments),
+                owned: owned,
+                headers: []
+            )
+            return try await self.saveDraft(
+                MailActionScript.draft(draft, from: sender),
+                from: sender,
+                type: "CreateAction"
+            )
+        }
+
+        Tool(
             name: "mail_reply_draft",
             description:
                 "Save a reply to an email as a draft in the Mail app, in the same thread, with the original quoted below. Never sends: the user reviews the draft and sends it. Each call saves another draft. Tell the user the sender and recipients from the result.",
@@ -412,23 +513,11 @@ extension MailService {
                 author: content.headers.first { $0.name.lowercased() == "from" }?.value ?? record.sender,
                 date: record.date
             )
-            let recipients: String
-            do {
-                recipients = try await self.perform(
-                    MailActionScript.reply(target, text: text, from: sender, toAll: replyAll?.boolValue ?? false)
-                )
-            } catch MailActionError.timedOut {
-                throw MailActionError.replyTimedOut
-            }
-            let result: Value = [
-                "@context": "https://schema.org",
-                "@type": "ReplyAction",
-                "object": .string(id.description),
-                "sender": .string(sender),
-                "recipient": .array(recipients.split(separator: ",").map { .string(String($0)) }),
-                "description": "Saved in Drafts in Mail. Not sent.",
-            ]
-            return result
+            return try await self.saveDraft(
+                MailActionScript.reply(target, text: text, from: sender, toAll: replyAll?.boolValue ?? false),
+                from: sender,
+                type: "ReplyAction"
+            )
         }
     }
 
@@ -483,6 +572,27 @@ extension MailService {
         }
     }
 
+    /// Runs a handler that saves a draft, and returns its sender and recipients.
+    private func saveDraft(
+        _ subroutine: NSAppleScript.Subroutine,
+        from sender: String,
+        type: String
+    ) async throws -> Value {
+        let recipients: String
+        do {
+            recipients = try await perform(subroutine)
+        } catch MailActionError.timedOut {
+            throw MailActionError.draftTimedOut
+        }
+        return [
+            "@context": "https://schema.org",
+            "@type": .string(type),
+            "sender": .string(sender),
+            "recipient": .array(recipients.split(separator: ",").map { .string(String($0)) }),
+            "description": "Saved in Drafts in Mail. Not sent.",
+        ]
+    }
+
     private static func actionValue(_ id: Envelope.Message.Identifier, _ description: String) -> Value {
         [
             "@context": "https://schema.org",
@@ -490,6 +600,47 @@ extension MailService {
             "object": .string(id.description),
             "description": .string(description),
         ]
+    }
+}
+
+/// A new message to save as a draft.
+struct MailDraft: Equatable, Sendable {
+    let to: [String]
+    let cc: [String]
+    let bcc: [String]
+    let subject: String
+    let body: String
+
+    init(_ arguments: [String: Value]) throws {
+        to = try Self.addresses("to", in: arguments)
+        cc = try Self.addresses("cc", in: arguments)
+        bcc = try Self.addresses("bcc", in: arguments)
+        subject = try Self.text("subject", in: arguments) ?? ""
+        body = try Self.text("body", in: arguments) ?? ""
+        guard !to.isEmpty else { throw MailError.invalidArgument("to must have an address") }
+        guard !subject.contains(where: \.isNewline) else {
+            throw MailError.invalidArgument("subject must not contain line breaks")
+        }
+    }
+
+    static func text(_ name: String, in arguments: [String: Value]) throws -> String? {
+        guard let value = arguments[name], !value.isNull else { return nil }
+        guard let text = value.stringValue else { throw MailError.invalidArgument("\(name) must be text") }
+        return text
+    }
+
+    private static func addresses(_ name: String, in arguments: [String: Value]) throws -> [String] {
+        let addresses = (try text(name, in: arguments) ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for address in addresses {
+            guard address.split(separator: "@", omittingEmptySubsequences: false).filter({ !$0.isEmpty }).count == 2,
+                !address.contains(where: { $0.isWhitespace || "<>\"".contains($0) })
+            else {
+                throw MailError.invalidArgument("\(name) must have only addresses, such as name@example.com")
+            }
+        }
+        return addresses
     }
 }
 
@@ -508,6 +659,7 @@ enum MailReply {
             }
             return match
         }
+        if owned.count == 1 { return owned[0] }
         // The visible recipients decide. A message that hides them, such as a Bcc, can still name its delivery address.
         for names in [["to", "cc"], ["delivered-to", "x-original-to"]] {
             let addressed = Set(

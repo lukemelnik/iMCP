@@ -508,11 +508,13 @@ and never deletes a message permanently.
 Gmail can take a few minutes to confirm a move to Trash, so search again to check it.
 If Mail does not answer in time, the change may still happen later.
 
-`mail_reply_draft` saves a reply in Drafts, in the same thread, with the original quoted below.
-It never sends: you review the draft in Mail and send it yourself.
-Name the address to reply from, or iMCP uses the one the message was sent to.
+`mail_draft` saves a new message in Drafts,
+and `mail_reply_draft` saves a reply in the same thread, with the original quoted below.
+They never send: you review the draft in Mail and send it yourself.
+Name the address to send from.
+Without one, a reply uses the address the message was sent to.
 If that is not clear, it saves nothing and lists the addresses to choose from.
-Mail marks the reply's own lines as quoted in the plain-text version of the email;
+Mail marks the draft's own lines as quoted in the plain-text version of the email;
 the formatted version, which most email apps show, looks normal.
 
 ### Connect to Claude Desktop

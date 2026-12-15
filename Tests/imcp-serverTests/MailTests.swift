@@ -196,6 +196,43 @@ final class MailIndexTests: XCTestCase {
         XCTAssertTrue(text.hasSuffix("Bob <bob@example.com> wrote:\n> Hello\n> Are you free?"), text)
     }
 
+    func testDraftUsesTheRequestedSender() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        runner.answer("done\nme@example.com,work@example.com")
+        var arguments: [String: Value] = [
+            "to": "a@example.com, b@example.com", "cc": "c@example.com", "subject": "Hi", "body": "One\nTwo",
+        ]
+        await assertFails(
+            "mail_draft",
+            arguments,
+            with: .senderUnclear(owned: ["me@example.com", "work@example.com"])
+        )
+        arguments["from"] = "work@example.com"
+        let result = try await call("mail_draft", arguments)
+        XCTAssertEqual(result.objectValue?["sender"], "work@example.com")
+        XCTAssertEqual(
+            runner.calls.last,
+            .init(
+                "draftMessage",
+                [
+                    .strings(["a@example.com", "b@example.com"]), .strings(["c@example.com"]), .strings([]),
+                    .string("Hi"), .string("One\nTwo"), .string("work@example.com"),
+                ]
+            )
+        )
+
+        let count = runner.calls.count
+        for to in ["", "Alice", "a@example.com\nBcc: x@example.com"] {
+            arguments["to"] = .string(to)
+            do {
+                _ = try await call("mail_draft", arguments)
+                XCTFail("\(to) must fail.")
+            } catch {}
+        }
+        XCTAssertEqual(runner.calls.count, count)
+    }
+
     func testReplyDraftRefusesAnUnclearSender() throws {
         let owned = ["me@example.com", "work@example.com"]
         for value in ["team@example.com", "me@example.com, work@example.com"] {

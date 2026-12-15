@@ -293,7 +293,8 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
 
         Tool(
             name: "mail_compose",
-            description: "Open a compose URL in the default email app. Does not save or send a message.",
+            description:
+                "Open a compose window in the default email app. Does not save or send a message, and cannot choose the sender. To save a draft or send from a chosen address, use mail_draft.",
             inputSchema: .object(
                 properties: [
                     "to": .string(
