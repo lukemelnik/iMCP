@@ -91,6 +91,8 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
 
     /// Whether a call is changing messages in Mail now.
     let bulkCallIsRunning = OSAllocatedUnfairLock(initialState: false)
+    /// The last listing of each mailbox that messages moved to.
+    let listings = OSAllocatedUnfairLock<[MailDestination: MailboxListing]>(initialState: [:])
 
     /// Sends one-click unsubscribe requests.
     let unsubscriber: any MailUnsubscribing

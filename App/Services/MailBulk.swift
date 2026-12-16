@@ -122,6 +122,12 @@ struct MailboxListing: Sendable {
         }
     }
 
+    /// Keeps the messages at `rows` from an earlier listing, and adds `others`.
+    init(_ earlier: MailboxListing, rows: Set<Int64>, adding others: MailboxListing) {
+        self.rows = earlier.rows.filter { rows.contains($0.rowID) } + others.rows
+        for row in self.rows { counts[row.messageID, default: 0] += 1 }
+    }
+
     /// Returns the messages that `earlier` does not have, by Message-ID, because a sync can change the rows.
     func arrivals(since earlier: MailboxListing) -> [(rowID: Int64, messageID: String)] {
         rows.filter { counts[$0.messageID, default: 0] > earlier.counts[$0.messageID, default: 0] }
@@ -527,10 +533,29 @@ extension MailService {
         }
     }
 
+    /// Lists a mailbox. Mail reads a file for each Message-ID, and never gives a row to another message,
+    /// so after the first time this asks for the Message-IDs of new rows only.
     private func listing(of mailbox: MailDestination) async throws -> MailboxListing {
-        MailboxListing(
-            try await perform(MailActionScript.contents(accountID: mailbox.accountID, mailbox: mailbox.mailbox))
-        )
+        let (accountID, path) = (mailbox.accountID, mailbox.mailbox)
+        let listing: MailboxListing
+        if let earlier = listings.withLock({ $0[mailbox] }) {
+            let rows = Set(
+                try await perform(MailActionScript.rows(accountID: accountID, mailbox: path))
+                    .split(separator: "\n").compactMap { Int64($0) }
+            )
+            let new = rows.subtracting(earlier.rows.map(\.rowID)).sorted()
+            let added =
+                new.isEmpty
+                ? ""
+                : try await perform(MailActionScript.contents(accountID: accountID, mailbox: path, rows: new))
+            listing = MailboxListing(earlier, rows: rows, adding: MailboxListing(added))
+        } else {
+            listing = MailboxListing(
+                try await perform(MailActionScript.contents(accountID: accountID, mailbox: path))
+            )
+        }
+        listings.withLock { $0[mailbox] = listing }
+        return listing
     }
 
     /// Returns counts, with details of failures only, grouped by their reason.

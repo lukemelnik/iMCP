@@ -121,7 +121,8 @@ final class MailIndexTests: XCTestCase {
         )
     }
 
-    private var changes: [NSAppleScript.Subroutine] { runner.calls.filter { $0.name != "mailboxContents" } }
+    private var changes: [NSAppleScript.Subroutine] { runner.calls.filter { !listings.contains($0.name) } }
+    private let listings = ["mailboxContents", "mailboxRows", "rowContents"]
 
     func testActionsNameTheMessageByRowAndMessageID() async throws {
         ServiceWrites.setEnabled(true, serviceID: service.serviceID)
@@ -322,6 +323,24 @@ final class MailIndexTests: XCTestCase {
         XCTAssertEqual(rest?["unexpected"], [])
         XCTAssertEqual(rest?["receipt"], first?["receipt"])
         XCTAssertEqual(changes, [move(10), move(11), move(12), move(13)])
+    }
+
+    func testTrashReadsTheMessageIDsOfNewRowsOnly() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try fixture.addTrash()
+        try addAlerts(10 ... 12)
+        runner.fill("Deleted Messages", [(70, "old@example.com")])
+        for ids in [["V10:1:10", "V10:1:11"], ["V10:1:12"]] as [Value] {
+            let result = try await call("mail_messages_trash", ["ids": ids]).objectValue
+            XCTAssertEqual(result?["pending"], 0)
+            XCTAssertEqual(result?["failed"], 0)
+        }
+        XCTAssertEqual(runner.calls.filter { $0.name == "mailboxContents" }.count, 1)
+        XCTAssertEqual(
+            runner.calls.filter { $0.name == "rowContents" }.map { $0.parameters[2] },
+            [.strings(["1000"]), .strings(["1001"]), .strings(["1002"])]
+        )
     }
 
     func testTrashCountsOnlyWhatArrives() async throws {
@@ -1053,6 +1072,15 @@ private final class RecordingMailScriptRunner: MailScriptRunning {
             case "mailboxContents":
                 return (["done"] + state.mailboxes[texts[1], default: []].map { "\($0.rowID) \($0.messageID)" })
                     .joined(separator: "\n")
+            case "mailboxRows":
+                return (["done"] + state.mailboxes[texts[1], default: []].map { "\($0.rowID)" })
+                    .joined(separator: "\n")
+            case "rowContents":
+                guard case .strings(let rows) = subroutine.parameters[2] else { return "done" }
+                return
+                    (["done"]
+                    + state.mailboxes[texts[1], default: []].filter { rows.contains(String($0.rowID)) }
+                    .map { "\($0.rowID) \($0.messageID)" }).joined(separator: "\n")
             default:
                 return state.answers[subroutine.name] ?? state.answer
             }

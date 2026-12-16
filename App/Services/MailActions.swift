@@ -80,6 +80,20 @@ enum MailActionScript {
         .init("mailboxContents", [.string(accountID), .string(mailbox)])
     }
 
+    /// Lists the rows of a mailbox. Unlike a Message-ID, a row does not make Mail read the message's file.
+    static func rows(accountID: String, mailbox: String) -> NSAppleScript.Subroutine {
+        .init("mailboxRows", [.string(accountID), .string(mailbox)])
+    }
+
+    /// Lists the row and Message-ID of the messages at some rows, without those that are gone.
+    static func contents(
+        accountID: String,
+        mailbox: String,
+        rows: [Int64]
+    ) -> NSAppleScript.Subroutine {
+        .init("rowContents", [.string(accountID), .string(mailbox), .strings(rows.map(String.init))])
+    }
+
     /// Lists the identifier, name and addresses of each account.
     static let accounts = NSAppleScript.Subroutine("accountList", [])
 
@@ -174,6 +188,33 @@ enum MailActionScript {
             end repeat
             return my joinWith(theLines, linefeed)
         end mailboxContents
+
+        on mailboxRows(accountID, boxPath)
+            with timeout of 120 seconds
+                tell application id "com.apple.mail"
+                    set theRows to id of messages of mailbox boxPath of (first account whose id is accountID)
+                end tell
+            end timeout
+            return my joinWith({"done"} & theRows, linefeed)
+        end mailboxRows
+
+        on rowContents(accountID, boxPath, rowTexts)
+            set theLines to {"done"}
+            with timeout of 30 seconds
+                tell application id "com.apple.mail"
+                    set theAccount to first account whose id is accountID
+                    repeat with rowText in rowTexts
+                        set rowID to (contents of rowText) as integer
+                        try
+                            set foundID to message id of («class mssg» id rowID of mailbox boxPath of theAccount)
+                            set end of theLines to (rowID as text) & " " & foundID
+                        on error number -1728
+                        end try
+                    end repeat
+                end tell
+            end timeout
+            return my joinWith(theLines, linefeed)
+        end rowContents
 
         on accountList()
             set theLines to {"done"}
