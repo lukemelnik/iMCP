@@ -273,7 +273,7 @@ final class MailIndexTests: XCTestCase {
         }
     }
 
-    func testBulkTrashStopsAtTheFirstWrongMessage() async throws {
+    func testBulkTrashReportsAWrongMessageAfterTheBatch() async throws {
         ServiceWrites.setEnabled(true, serviceID: service.serviceID)
         defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
         try fixture.addTrash()
@@ -283,16 +283,17 @@ final class MailIndexTests: XCTestCase {
         runner.onMove { $0 == "message-12@example.com" ? ["message-11@example.com"] : [$0] }
         let ids: Value = ["V10:1:15", "V10:1:12", "V10:1:14"]
         let result = try await call("mail_messages_trash", ["ids": ids]).objectValue
-        XCTAssertEqual(changes, [move(15), move(12)])
-        XCTAssertEqual(result?["changed"], 1)
-        XCTAssertEqual(result?["failed"], 1)
-        XCTAssertEqual(result?["pending"], 1)
+        XCTAssertEqual(changes, [move(15), move(12), move(14)])
+        XCTAssertEqual(result?["changed"], 2)
+        XCTAssertEqual(result?["unconfirmedIds"], ["V10:1:12"])
+        XCTAssertEqual(result?["failed"], 0)
+        XCTAssertEqual(result?["pending"], 0)
         XCTAssertEqual(result?["unexpected"]?.arrayValue?.count, 1)
         XCTAssertTrue(result?["description"]?.stringValue?.hasPrefix("STOPPED") == true)
 
         // A single message reports it too, also when the right one moved as well.
         runner.onMove { [$0, "message-13@example.com"] }
-        let single = try await call("mail_messages_trash", ["id": "V10:1:14"]).objectValue
+        let single = try await call("mail_messages_trash", ["id": "V10:1:10"]).objectValue
         XCTAssertEqual(single?["changed"], 1)
         XCTAssertEqual(single?["unexpected"]?.arrayValue?.count, 1)
     }
@@ -310,7 +311,8 @@ final class MailIndexTests: XCTestCase {
         let ids = ["V10:1:99", "V10:1:10", "V10:1:11", "V10:1:12", "V10:1:13", "V10:1:10"].map(Value.string)
         let first = try await call("mail_messages_trash", ["ids": .array(ids)]).objectValue
         XCTAssertEqual(first?["changed"], 1)
-        XCTAssertEqual(first?["failed"], 2)
+        XCTAssertEqual(first?["unconfirmed"], 1)
+        XCTAssertEqual(first?["failed"], 1)
         XCTAssertEqual(first?["pending"], 2)
 
         // The move without an answer happens late, which is not a wrong message.
@@ -339,7 +341,7 @@ final class MailIndexTests: XCTestCase {
         XCTAssertEqual(runner.calls.filter { $0.name == "mailboxContents" }.count, 1)
         XCTAssertEqual(
             runner.calls.filter { $0.name == "rowContents" }.map { $0.parameters[2] },
-            [.strings(["1000"]), .strings(["1001"]), .strings(["1002"])]
+            [.strings(["1000", "1001"]), .strings(["1002"])]
         )
     }
 
@@ -348,22 +350,31 @@ final class MailIndexTests: XCTestCase {
         defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
         try fixture.addTrash()
         try addAlerts(10 ... 11)
-        runner.onMove { _ in [] }
+        runner.onMove { $0 == "message-10@example.com" ? [] : [$0] }
         let result = try await call("mail_messages_trash", ["ids": ["V10:1:10", "V10:1:11"]]).objectValue
-        XCTAssertEqual(result?["changed"], 0)
-        XCTAssertEqual(result?["failed"], 1)
-        XCTAssertEqual(result?["pending"], 1)
-        XCTAssertEqual(changes, [move(10)])
-        XCTAssertNotEqual(result?["receipt"], .null)
+        XCTAssertEqual(result?["changed"], 1)
+        XCTAssertEqual(result?["unconfirmedIds"], ["V10:1:10"])
+        XCTAssertEqual(result?["failed"], 0)
+        XCTAssertEqual(result?["pending"], 0)
+        XCTAssertEqual(changes, [move(10), move(11)])
+
+        // The late one arrives after the call, and the receipt settles it.
+        runner.fill(
+            "Deleted Messages",
+            [(1000, "message-11@example.com"), (1001, "message-10@example.com")]
+        )
+        let receipt = try XCTUnwrap(result?["receipt"])
+        let status = try await call("mail_trash_status", ["receipt": receipt]).objectValue
+        XCTAssertEqual(status?["inTrash"], 2)
     }
 
     func testOneRequestHasALimit() async throws {
         ServiceWrites.setEnabled(true, serviceID: service.serviceID)
         defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
         try fixture.addTrash()
-        try addAlerts(10 ... 39)
+        try addAlerts(200 ... 304)
         let first = try await call("mail_messages_select", ["subject": "alert"]).objectValue
-        XCTAssertEqual(first?["matchCount"], 25)
+        XCTAssertEqual(first?["matchCount"], 100)
         XCTAssertEqual(first?["hasMore"], true)
         let cursor = try XCTUnwrap(first?["nextCursor"])
         let second = try await call("mail_messages_select", ["subject": "alert", "cursor": cursor]).objectValue
@@ -372,7 +383,7 @@ final class MailIndexTests: XCTestCase {
         do {
             _ = try await call(
                 "mail_messages_trash",
-                ["ids": .array((10 ... 35).map { .string("V10:1:\($0)") })]
+                ["ids": .array((200 ... 300).map { .string("V10:1:\($0)") })]
             )
             XCTFail("A longer list must fail.")
         } catch {}

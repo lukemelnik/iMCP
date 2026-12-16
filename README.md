@@ -523,15 +523,15 @@ If Mail does not answer in time, the change may still happen later.
 Each of these tools takes one `id`, a list of `ids`, or a `selection`.
 `mail_messages_select` takes the search filters and returns the count, the senders, a sample and a `selection`
 that names exactly those messages, so mail that arrives later is never included.
-A selection holds up to 25 messages and lasts an hour, or until iMCP quits.
+A selection holds up to 100 messages and lasts an hour, or until iMCP quits.
 If more match, select again with `nextCursor` as `cursor` for the older ones.
 A blank or unknown filter is an error, so a mistake never widens a selection.
-Each call works for about 45 seconds and reports how many messages it changed, how many failed and how many are left;
+Each call moves messages for about 45 seconds, then reports how many it changed, how many failed and how many are left;
 pass the same selection again to continue.
 
-After each move, iMCP looks at the mailbox that the message went to.
-It counts the message only when Mail shows it there,
-and it stops and lists the `unexpected` messages if any other message arrived.
+After all the moves of a call, iMCP looks at the mailbox that the messages went to.
+It counts a message only when Mail shows it there, and reports the others as `unconfirmed`, because Mail can be slow.
+It lists the `unexpected` messages if any other message arrived.
 Move those back in Mail if you did not move them yourself.
 Archiving is not available for Gmail accounts.
 

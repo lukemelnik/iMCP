@@ -4,8 +4,8 @@ import MCP
 import os
 
 /// The most messages that one selection or one list can hold.
-let maximumBulkMessages = 25
-/// How often iMCP looks for a moved message in its new mailbox, one second apart.
+let maximumBulkMessages = 100
+/// How often iMCP looks for the moved messages in their new mailbox, one second apart.
 private let confirmationAttempts = 5
 /// How long one tool call starts new changes, so that it answers before a client gives up.
 private let timeBudget: Duration = .seconds(45)
@@ -138,11 +138,22 @@ struct MailboxListing: Sendable {
 struct MailBulkOutcome: Sendable {
     var changed: [(id: Envelope.Message.Identifier, task: MailBulkTask)] = []
     var failures: [(id: Envelope.Message.Identifier, error: any Error)] = []
-    /// Failures without a confirmation from Mail, which may have changed the message anyway.
+    /// Changes that Mail was asked for but has not confirmed. They may have happened, or may still happen.
     var uncertain: [(id: Envelope.Message.Identifier, task: MailBulkTask)] = []
     var pending: [Envelope.Message.Identifier]
     /// Messages that arrived where this call moved messages, but that it did not choose.
     var unexpected: [String] = []
+
+    /// Notes a change that Mail got, so that it has a record even if the call ends early.
+    mutating func send(_ id: Envelope.Message.Identifier, _ task: MailBulkTask) {
+        uncertain.append((id, task))
+        pending.removeAll { $0 == id }
+    }
+
+    mutating func confirm(_ ids: Set<Envelope.Message.Identifier>) {
+        changed += uncertain.filter { ids.contains($0.id) }
+        uncertain.removeAll { ids.contains($0.id) }
+    }
 
     mutating func fail(_ id: Envelope.Message.Identifier, _ error: any Error) {
         failures.append((id, error))
@@ -200,7 +211,7 @@ extension MailService {
         Tool(
             name: "mail_messages_trash",
             description:
-                "Move emails to Trash in the Mail app. \(targetGuidance) Never deletes permanently: a message that is already in Trash is an error. Changes one message at a time, counts it only when Mail shows it in Trash, and stops if any other message arrives there. If the result lists unexpected messages, stop and tell the user: they can move them back in Mail. Returns a receipt to check later with mail_trash_status.",
+                "Move emails to Trash in the Mail app. \(targetGuidance) Never deletes permanently: a message that is already in Trash is an error. Checks each message just before its move, and checks Trash once after all the moves of the call. Counts a message as changed only when Mail shows it in Trash. Unconfirmed messages are not failures and need no retry: check them later with the receipt. If the result lists unexpected messages, stop and tell the user: they can move them back in Mail. Returns a receipt to check later with mail_trash_status.",
             inputSchema: .object(properties: mailTargetProperties, additionalProperties: false),
             annotations: .init(
                 title: "Move Mail to Trash",
@@ -452,11 +463,10 @@ extension MailService {
         return nil
     }
 
-    /// Changes one message at a time until nothing is left, the time is up, or something is not as expected.
+    /// Changes one message after another until nothing is left or the time is up, then confirms the moves together.
     ///
     /// Mail's `delete` and `move` find a message by its position, so they can change its neighbor when mail syncs.
-    /// The script sets the mailbox of the message by its identifier instead,
-    /// and after each move this looks at the destination, to count only what arrived and to stop if anything else did.
+    /// The script sets the mailbox of the message by its identifier instead, and checks its Message-ID just before.
     private func run(_ action: MailBulkAction, _ outcome: inout MailBulkOutcome) async throws {
         // Mail answers one request at a time, and one call's moves must not look like another's mistakes.
         guard
@@ -468,10 +478,7 @@ extension MailService {
         }
         defer { bulkCallIsRunning.withLock { $0 = false } }
         let start = ContinuousClock.now
-        // A server can still be working on the messages of earlier calls, so those are not a surprise.
-        var expected = Set(receipts.all().flatMap(\.content).map(\.messageID))
         var before: [MailDestination: MailboxListing] = [:]
-        var moved: [MailDestination: [String: Int]] = [:]
 
         while let id = outcome.pending.first, ContinuousClock.now - start < timeBudget {
             try Task.checkCancellation()
@@ -485,7 +492,15 @@ extension MailService {
                 continue
             }
             if let destination = task.destination {
-                if before[destination] == nil { before[destination] = try await listing(of: destination) }
+                if before[destination] == nil {
+                    do {
+                        before[destination] = try await listing(of: destination)
+                    } catch {
+                        // Messages that already moved, to another account's mailbox, still need their confirmation.
+                        if outcome.uncertain.isEmpty { throw error }
+                        break
+                    }
+                }
                 // The index can be behind the Mail app.
                 if before[destination]?.rows.contains(where: { $0.rowID == task.target.rowID }) == true {
                     outcome.fail(id, action == .trash ? MailActionError.alreadyInTrash : .notInInbox)
@@ -495,41 +510,56 @@ extension MailService {
 
             do {
                 try await perform(MailActionScript.change(action, task))
+            } catch MailActionError.timedOut {
+                // The change may still happen, and Mail is too busy for more.
+                outcome.send(id, task)
+                break
             } catch let error as MailActionError {
-                if error == .automationDenied { throw error }
-                // After a timeout the change may still happen, and Mail is too busy for more.
-                if error == .timedOut { outcome.uncertain.append((id, task)) }
                 outcome.fail(id, error)
-                if error == .timedOut { return }
+                if error == .automationDenied { throw error }
                 continue
             }
-            guard let destination = task.destination, let earlier = before[destination] else {
-                outcome.changed.append((id, task))
-                outcome.pending.removeAll { $0 == id }
-                continue
-            }
+            outcome.send(id, task)
+            if task.destination == nil { outcome.confirm([id]) }
+        }
+        if !before.isEmpty { await confirmMoves(&outcome, since: before) }
+    }
 
-            let messageID = task.target.messageID
-            expected.insert(messageID)
-            moved[destination, default: [:]][messageID, default: 0] += 1
-            let wanted = earlier.counts[messageID, default: 0] + moved[destination, default: [:]][messageID, default: 0]
-            var isConfirmed = false
-            for attempt in 1 ... confirmationAttempts where !isConfirmed && outcome.unexpected.isEmpty {
-                // Once sent, the move is recorded even if the call is canceled or Mail does not answer.
-                if attempt > 1 { try? await Task.sleep(for: .seconds(1)) }
-                guard let now = try? await listing(of: destination) else { continue }
-                isConfirmed = now.counts[messageID, default: 0] >= wanted
-                outcome.unexpected = now.arrivals(since: earlier).filter { !expected.contains($0.messageID) }
+    /// Looks at the mailboxes that messages moved to, to count only what arrived and to find anything else that did.
+    ///
+    /// What does not arrive in time, or when Mail is too busy to answer, stays uncertain.
+    private func confirmMoves(
+        _ outcome: inout MailBulkOutcome,
+        since before: [MailDestination: MailboxListing]
+    ) async {
+        let sent = outcome.uncertain
+        // A server can still be working on the messages of earlier calls, so those are not a surprise.
+        let expected = Set(receipts.all().flatMap(\.content).map(\.messageID) + sent.map(\.task.target.messageID))
+        for attempt in 1 ... confirmationAttempts {
+            if attempt > 1 { try? await Task.sleep(for: .seconds(1)) }
+            for (destination, earlier) in before {
+                let now: MailboxListing
+                do {
+                    now = try await listing(of: destination)
+                } catch MailActionError.timedOut {
+                    return
+                } catch {
+                    continue
+                }
+                outcome.unexpected += now.arrivals(since: earlier).filter { !expected.contains($0.messageID) }
                     .map { "\(destination.id):\($0.rowID)" }
+                // Copies of one message share a Message-ID, so each arrival confirms one copy.
+                var arrived = now.counts
+                for (messageID, count) in earlier.counts { arrived[messageID]? -= count }
+                var confirmed: Set<Envelope.Message.Identifier> = []
+                for (id, task) in sent where task.destination == destination {
+                    guard let count = arrived[task.target.messageID], count > 0 else { continue }
+                    arrived[task.target.messageID] = count - 1
+                    confirmed.insert(id)
+                }
+                outcome.confirm(confirmed)
             }
-            if isConfirmed {
-                outcome.changed.append((id, task))
-                outcome.pending.removeAll { $0 == id }
-            } else {
-                outcome.uncertain.append((id, task))
-                outcome.fail(id, MailActionError.unconfirmed)
-            }
-            if !isConfirmed || !outcome.unexpected.isEmpty { return }
+            if outcome.uncertain.isEmpty || !outcome.unexpected.isEmpty { return }
         }
     }
 
@@ -567,6 +597,10 @@ extension MailService {
             "@type": "UpdateAction",
             "changed": .int(outcome.changed.count),
             "pending": .int(outcome.pending.count),
+            "unconfirmed": .int(outcome.uncertain.count),
+            "unconfirmedIds": .array(
+                outcome.uncertain.prefix(maximumListedFailures).map { .string($0.id.description) }
+            ),
             "failed": .int(outcome.failures.count),
             "failures": .array(
                 failures.map { reason, items in
@@ -587,7 +621,10 @@ extension MailService {
                     + (outcome.changed.isEmpty && outcome.uncertain.isEmpty ? "Nothing was changed. " : "")
                     + (outcome.changed.isEmpty ? "" : action.description + " ")
                     + (outcome.uncertain.isEmpty
-                        ? "" : "Mail did not confirm \(outcome.uncertain.count), which may have changed anyway.")
+                        ? ""
+                        : "Mail has not confirmed \(outcome.uncertain.count) yet, which can be slow rather than wrong. Do not send them again: check "
+                            + (action == .trash
+                                ? "with mail_trash_status and the receipt." : "with mail_messages_search."))
             ),
         ]
     }

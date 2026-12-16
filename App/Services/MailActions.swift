@@ -200,7 +200,7 @@ enum MailActionScript {
 
         on rowContents(accountID, boxPath, rowTexts)
             set theLines to {"done"}
-            with timeout of 30 seconds
+            with timeout of 120 seconds
                 tell application id "com.apple.mail"
                     set theAccount to first account whose id is accountID
                     repeat with rowText in rowTexts
@@ -353,7 +353,6 @@ enum MailActionError: LocalizedError, CustomStringConvertible, Equatable {
     case notInInbox
     case noArchive
     case alreadyInTrash
-    case unconfirmed
     case gmailArchive
     case noTrash
     case senderNotOwned(String, owned: [String])
@@ -396,9 +395,6 @@ enum MailActionError: LocalizedError, CustomStringConvertible, Equatable {
             return "Nothing was changed: the account has no archive mailbox."
         case .alreadyInTrash:
             return "Nothing was changed: the message is already in Trash, and iMCP never deletes permanently."
-        case .unconfirmed:
-            return
-                "Mail accepted the move but did not show the message in its new mailbox, so the outcome is unknown: it may still happen. Check with mail_trash_status or mail_messages_search before you try again."
         case .gmailArchive:
             return
                 "Nothing was changed: Mail has no reliable way to archive one Gmail message. Ask the user to archive it in Mail."
