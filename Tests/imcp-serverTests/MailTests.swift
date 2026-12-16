@@ -372,9 +372,14 @@ final class MailIndexTests: XCTestCase {
         ServiceWrites.setEnabled(true, serviceID: service.serviceID)
         defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
         try fixture.addTrash()
-        try addAlerts(200 ... 304)
+        try addAlerts(2000 ... 3004)
         let first = try await call("mail_messages_select", ["subject": "alert"]).objectValue
-        XCTAssertEqual(first?["matchCount"], 100)
+        XCTAssertEqual(first?["matchCount"], 1000)
+        let selection = try XCTUnwrap(first?["selection"]?.stringValue)
+        XCTAssertEqual(
+            service.selections.read(selection)?.ids.map(\.rowID),
+            (2005 ... 3004).reversed().map(Int64.init)
+        )
         XCTAssertEqual(first?["hasMore"], true)
         let cursor = try XCTUnwrap(first?["nextCursor"])
         let second = try await call("mail_messages_select", ["subject": "alert", "cursor": cursor]).objectValue
@@ -383,7 +388,7 @@ final class MailIndexTests: XCTestCase {
         do {
             _ = try await call(
                 "mail_messages_trash",
-                ["ids": .array((200 ... 300).map { .string("V10:1:\($0)") })]
+                ["ids": .array((2000 ... 2100).map { .string("V10:1:\($0)") })]
             )
             XCTFail("A longer list must fail.")
         } catch {}

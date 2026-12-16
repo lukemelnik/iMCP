@@ -523,7 +523,8 @@ If Mail does not answer in time, the change may still happen later.
 Each of these tools takes one `id`, a list of `ids`, or a `selection`.
 `mail_messages_select` takes the search filters and returns the count, the senders, a sample and a `selection`
 that names exactly those messages, so mail that arrives later is never included.
-A selection holds up to 100 messages and lasts an hour, or until iMCP quits.
+A selection holds up to 1,000 messages, a list of `ids` up to 100.
+A selection lasts an hour, or until iMCP quits.
 If more match, select again with `nextCursor` as `cursor` for the older ones.
 A blank or unknown filter is an error, so a mistake never widens a selection.
 Each call moves messages for about 45 seconds, then reports how many it changed, how many failed and how many are left;

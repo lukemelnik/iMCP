@@ -3,8 +3,10 @@ import Foundation
 import MCP
 import os
 
-/// The most messages that one selection or one list can hold.
+/// The most messages that one list of identifiers can hold, and the most that one search returns.
 let maximumBulkMessages = 100
+/// The most messages that one selection can hold.
+private let maximumSelectedMessages = 1000
 /// How often iMCP looks for the moved messages in their new mailbox, one second apart.
 private let confirmationAttempts = 5
 /// How long one tool call starts new changes, so that it answers before a client gives up.
@@ -166,7 +168,7 @@ extension MailService {
         Tool(
             name: "mail_messages_select",
             description:
-                "Select all messages that match filters, to trash, archive or mark them together. Changes nothing. Returns the count, counts by sender, a sample, and a selection that holds exactly these messages, for mail_messages_trash, mail_messages_archive or mail_messages_mark. A selection holds up to \(maximumBulkMessages) messages; for more, select again with nextCursor. Leaves out Trash. Filters work as in mail_messages_search. Show the user the result and get their approval before you use the selection.",
+                "Select all messages that match filters, to trash, archive or mark them together. Changes nothing. Returns the count, counts by sender, a sample, and a selection that holds exactly these messages, for mail_messages_trash, mail_messages_archive or mail_messages_mark. A selection holds up to \(maximumSelectedMessages) messages; for more, select again with nextCursor. Leaves out Trash. Filters work as in mail_messages_search. Show the user the result and get their approval before you use the selection.",
             inputSchema: .object(
                 properties: mailFilterProperties.merging(
                     [
@@ -278,12 +280,17 @@ extension MailService {
                 .map(\.id)
         )
 
-        let page = request
-        let result = try await retryingSearch { store in try await store.search(page) }
-        let records = result.records
+        // One search returns at most `maximumBulkMessages`, so a large selection takes several.
+        var records: [Envelope.Message] = []
+        repeat {
+            let page = request
+            let result = try await retryingSearch { store in try await store.search(page) }
+            records += result.records
+            request.cursor = result.nextCursor
+        } while request.cursor != nil && records.count < maximumSelectedMessages
         let selection =
             records.isEmpty ? nil : selections.store(MailSelection(ids: records.map(\.id), receipt: nil))
-        return Self.selectionValue(records, nextCursor: result.nextCursor, selection: selection)
+        return Self.selectionValue(records, nextCursor: request.cursor, selection: selection)
     }
 
     /// Whether a mailbox URL names a Trash mailbox.
@@ -330,7 +337,15 @@ extension MailService {
             ),
             "newest": records.first.map { .string($0.date.formatted(.iso8601)) } ?? .null,
             "oldest": records.last.map { .string($0.date.formatted(.iso8601)) } ?? .null,
-            "sample": .array(sample.map(\.value)),
+            "sample": .array(
+                sample.map {
+                    [
+                        "dateReceived": .string($0.date.formatted(.iso8601)),
+                        "sender": $0.sender.map(Value.string) ?? .null,
+                        "subject": $0.subject.map(Value.string) ?? .null,
+                    ]
+                }
+            ),
             "description": .string(
                 "Nothing was changed."
                     + (nextCursor == nil
