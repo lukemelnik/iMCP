@@ -1,3 +1,4 @@
+import Carbon
 import Envelope
 import Foundation
 import MCP
@@ -8,10 +9,19 @@ import MCP
 protocol MailScriptRunning: Sendable {
     /// Runs `subroutine` of ``MailActionScript/source`` and returns the outcome that it names.
     func run(_ subroutine: NSAppleScript.Subroutine) async throws -> String
+
+    /// Whether Mail is open and answers without asking the person first.
+    var answersWithoutPrompt: Bool { get }
 }
 
 /// Runs the script in the Mail app, which asks the person to allow it the first time.
 struct AppleMailScriptRunner: MailScriptRunning {
+    var answersWithoutPrompt: Bool {
+        let mail = NSAppleEventDescriptor(bundleIdentifier: "com.apple.mail")
+        guard let target = mail.aeDesc else { return false }
+        return AEDeterminePermissionToAutomateTarget(target, typeWildCard, typeWildCard, false) == noErr
+    }
+
     func run(_ subroutine: NSAppleScript.Subroutine) async throws -> String {
         do {
             return try await NSAppleScript.execute(MailActionScript.source, calling: subroutine).stringValue ?? ""
@@ -57,17 +67,21 @@ struct MailScriptTarget: Equatable, Sendable {
 ///
 /// Every value reaches a handler as a parameter, never as source text.
 enum MailActionScript {
-    static func mark(_ target: MailScriptTarget, isRead: Bool) -> NSAppleScript.Subroutine {
-        .init("markMessage", target.parameters + [.boolean(isRead)])
+    /// Changes one message.
+    static func change(_ action: MailBulkAction, _ task: MailBulkTask) -> NSAppleScript.Subroutine {
+        if case .mark(let isRead) = action {
+            return .init("markMessage", task.target.parameters + [.boolean(isRead)])
+        }
+        return .init("moveMessage", task.target.parameters + [.string(task.destination?.mailbox ?? "")])
     }
 
-    static func trash(_ target: MailScriptTarget) -> NSAppleScript.Subroutine {
-        .init("trashMessage", target.parameters)
+    /// Lists the row and Message-ID of each message in a mailbox.
+    static func contents(accountID: String, mailbox: String) -> NSAppleScript.Subroutine {
+        .init("mailboxContents", [.string(accountID), .string(mailbox)])
     }
 
-    static func archive(_ target: MailScriptTarget, to mailbox: String) -> NSAppleScript.Subroutine {
-        .init("archiveMessage", target.parameters + [.string(mailbox)])
-    }
+    /// Lists the identifier, name and addresses of each account.
+    static let accounts = NSAppleScript.Subroutine("accountList", [])
 
     /// Reads the addresses that Mail can send from, and the text of the message.
     static func replyContext(_ target: MailScriptTarget) -> NSAppleScript.Subroutine {
@@ -110,48 +124,82 @@ enum MailActionScript {
             end tell
         end findMessage
 
-        on markMessage(accountID, boxPath, rowText, messageID, isRead)
-            with timeout of 120 seconds
+        -- Mail's `delete` and `move`, and any search with `whose`, find a message by its position in the list.
+        -- When mail syncs in between, they change its neighbor. A reference by id has no position.
+        -- It also finds messages in other mailboxes, so the Message-ID is what confirms the message.
+        on moveMessage(accountID, boxPath, rowText, messageID, otherPath)
+            with timeout of 30 seconds
                 tell application id "com.apple.mail"
-                    set theMessage to my findMessage(accountID, boxPath, rowText, messageID)
-                    if theMessage is missing value then return "notFound"
-                    set read status of theMessage to isRead
+                    set theAccount to first account whose id is accountID
+                    set theBox to mailbox otherPath of theAccount
+                    set rowID to rowText as integer
+                    try
+                        set foundID to message id of («class mssg» id rowID of mailbox boxPath of theAccount)
+                    on error number -1728
+                        return "notFound"
+                    end try
+                    if foundID is not messageID then return "notFound"
+                    set mailbox of («class mssg» id rowID of mailbox boxPath of theAccount) to theBox
+                    return "done"
+                end tell
+            end timeout
+        end moveMessage
+
+        on markMessage(accountID, boxPath, rowText, messageID, isRead)
+            with timeout of 30 seconds
+                tell application id "com.apple.mail"
+                    set theAccount to first account whose id is accountID
+                    set rowID to rowText as integer
+                    try
+                        set foundID to message id of («class mssg» id rowID of mailbox boxPath of theAccount)
+                    on error number -1728
+                        return "notFound"
+                    end try
+                    if foundID is not messageID then return "notFound"
+                    set read status of («class mssg» id rowID of mailbox boxPath of theAccount) to isRead
                     return "done"
                 end tell
             end timeout
         end markMessage
 
-        on trashMessage(accountID, boxPath, rowText, messageID)
+        on mailboxContents(accountID, boxPath)
             with timeout of 120 seconds
                 tell application id "com.apple.mail"
-                    set theMessage to my findMessage(accountID, boxPath, rowText, messageID)
-                    if theMessage is missing value then return "notFound"
-                    if (count of (messages of trash mailbox whose id is (rowText as integer))) > 0 then return "alreadyInTrash"
-                    if not (move deleted messages to trash of (first account whose id is accountID)) then return "noTrash"
-                    delete theMessage
-                    return "done"
+                    set {theRows, theIDs} to {id, message id} of messages of mailbox boxPath of (first account whose id is accountID)
                 end tell
             end timeout
-        end trashMessage
+            set theLines to {"done"}
+            repeat with i from 1 to count of theRows
+                set end of theLines to ((item i of theRows) as text) & " " & ((item i of theIDs) as text)
+            end repeat
+            return my joinWith(theLines, linefeed)
+        end mailboxContents
 
-        on archiveMessage(accountID, boxPath, rowText, messageID, archivePath)
-            with timeout of 120 seconds
+        on accountList()
+            set theLines to {"done"}
+            with timeout of 10 seconds
                 tell application id "com.apple.mail"
-                    set theMessage to my findMessage(accountID, boxPath, rowText, messageID)
-                    if theMessage is missing value then return "notFound"
-                    move theMessage to mailbox archivePath of (first account whose id is accountID)
-                    return "done"
+                    repeat with theAccount in accounts
+                        set theAddresses to email addresses of theAccount
+                        if class of theAddresses is not list then set theAddresses to {}
+                        set end of theLines to (id of theAccount) & tab & (name of theAccount) & tab & my joinItems(theAddresses)
+                    end repeat
                 end tell
             end timeout
-        end archiveMessage
+            return my joinWith(theLines, linefeed)
+        end accountList
 
         on joinItems(theItems)
+            return my joinWith(theItems, ",")
+        end joinItems
+
+        on joinWith(theItems, theDelimiter)
             set oldDelimiters to AppleScript's text item delimiters
-            set AppleScript's text item delimiters to ","
+            set AppleScript's text item delimiters to theDelimiter
             set joined to theItems as text
             set AppleScript's text item delimiters to oldDelimiters
             return joined
-        end joinItems
+        end joinWith
 
         on ownedAddresses()
             tell application id "com.apple.mail"
@@ -264,11 +312,23 @@ enum MailActionError: LocalizedError, CustomStringConvertible, Equatable {
     case notInInbox
     case noArchive
     case alreadyInTrash
+    case unconfirmed
+    case gmailArchive
     case noTrash
     case senderNotOwned(String, owned: [String])
     case senderUnclear(owned: [String])
     case wrongSender
     case draftTimedOut
+    case busy
+
+    /// Creates the error for an outcome that the script names.
+    init(outcome: String) {
+        switch outcome {
+        case "notFound": self = .notFound
+        case "wrongSender": self = .wrongSender
+        default: self = .scriptFailed("Mail returned an unexpected answer")
+        }
+    }
 
     var description: String { localizedDescription }
 
@@ -295,9 +355,14 @@ enum MailActionError: LocalizedError, CustomStringConvertible, Equatable {
             return "Nothing was changed: the account has no archive mailbox."
         case .alreadyInTrash:
             return "Nothing was changed: the message is already in Trash, and iMCP never deletes permanently."
-        case .noTrash:
+        case .unconfirmed:
             return
-                "Nothing was changed: this account does not move deleted messages to Trash, so deleting could be permanent."
+                "Mail accepted the move but did not show the message in its new mailbox, so the outcome is unknown: it may still happen. Check with mail_trash_status or mail_messages_search before you try again."
+        case .gmailArchive:
+            return
+                "Nothing was changed: Mail has no reliable way to archive one Gmail message. Ask the user to archive it in Mail."
+        case .noTrash:
+            return "Nothing was changed: iMCP found no Trash mailbox for the account."
         case .senderNotOwned(let sender, let owned):
             return
                 "No draft was saved: Mail has no account that sends from \(sender). It can send from: \(owned.joined(separator: ", "))."
@@ -306,6 +371,9 @@ enum MailActionError: LocalizedError, CustomStringConvertible, Equatable {
                 "No draft was saved: it is not clear which address to send from. Ask the user, then pass it as from. Mail can send from: \(owned.joined(separator: ", "))."
         case .wrongSender:
             return "No draft was saved: Mail did not accept the sender address."
+        case .busy:
+            return
+                "Nothing was changed: another call is changing messages. Wait for its result, then try again. A selection is still valid."
         case .draftTimedOut:
             return
                 "Mail did not answer in time, so the outcome is unknown: the draft may still be saved. Ask the user to check Drafts in Mail before you try again."
@@ -322,98 +390,6 @@ extension MailService {
     var writesEnabledByDefault: Bool { false }
 
     @ToolBuilder var actionTools: [Tool] {
-        Tool(
-            name: "mail_messages_mark",
-            description:
-                "Mark an email as read or unread in the Mail app. The local index can take a moment to show the change.",
-            inputSchema: .object(
-                properties: [
-                    "id": .string(description: "Message identifier from mail_messages_search"),
-                    "isRead": .boolean(description: "true to mark as read, false to mark as unread"),
-                ],
-                required: ["id", "isRead"],
-                additionalProperties: false
-            ),
-            annotations: .init(
-                title: "Mark Mail Read or Unread",
-                readOnlyHint: false,
-                destructiveHint: false,
-                idempotentHint: true,
-                openWorldHint: true
-            )
-        ) { arguments in
-            guard let isRead = arguments["isRead"]?.boolValue else {
-                throw MailError.invalidArgument("isRead must be true or false")
-            }
-            let id = try Self.messageIdentifier(in: arguments)
-            let target = try await self.scriptTarget(for: id).home
-            try await self.perform(MailActionScript.mark(target, isRead: isRead))
-            return Self.actionValue(id, isRead ? "Marked as read." : "Marked as unread.")
-        }
-
-        Tool(
-            name: "mail_messages_trash",
-            description:
-                "Move an email to Trash in the Mail app. Never deletes permanently: a message that is already in Trash is an error. The mail server can take a few minutes to confirm the move, most of all right after archiving the same message. The message's @id can change, so search again to find it.",
-            inputSchema: .object(
-                properties: ["id": .string(description: "Message identifier from mail_messages_search")],
-                required: ["id"],
-                additionalProperties: false
-            ),
-            annotations: .init(
-                title: "Move Mail to Trash",
-                readOnlyHint: false,
-                destructiveHint: true,
-                openWorldHint: true
-            )
-        ) { arguments in
-            let id = try Self.messageIdentifier(in: arguments)
-            let target = try await self.scriptTarget(for: id).home
-            try await self.perform(MailActionScript.trash(target))
-            return Self.actionValue(
-                id,
-                "Mail accepted the move to Trash. The mail server can take a few minutes to confirm it, and can undo it; search again before reporting it as done."
-            )
-        }
-
-        Tool(
-            name: "mail_messages_archive",
-            description:
-                "Move an email out of the inbox to its account's archive in the Mail app (All Mail for Gmail). The message's @id can change, so search again to find it.",
-            inputSchema: .object(
-                properties: ["id": .string(description: "Message identifier from mail_messages_search")],
-                required: ["id"],
-                additionalProperties: false
-            ),
-            annotations: .init(
-                title: "Archive Mail",
-                readOnlyHint: false,
-                destructiveHint: false,
-                openWorldHint: true
-            )
-        ) { arguments in
-            let id = try Self.messageIdentifier(in: arguments)
-            let (home, mailboxes) = try await self.scriptTarget(for: id)
-            guard let archive = Self.archiveMailbox(in: mailboxes) else { throw MailActionError.noArchive }
-            guard let inbox = mailboxes.first(where: { $0.lowercased() == "inbox" }) else {
-                throw MailActionError.notInInbox
-            }
-            // Gmail keeps every message in All Mail and only labels it INBOX,
-            // so the copy to move is the inbox's, whatever the home mailbox is.
-            let target = MailScriptTarget(
-                accountID: home.accountID,
-                mailbox: inbox,
-                rowID: home.rowID,
-                messageID: home.messageID
-            )
-            do {
-                try await self.perform(MailActionScript.archive(target, to: archive))
-            } catch MailActionError.notFound {
-                throw MailActionError.notInInbox
-            }
-            return Self.actionValue(id, "Moved from the inbox to \(archive).")
-        }
-
         Tool(
             name: "mail_draft",
             description:
@@ -484,7 +460,7 @@ extension MailService {
                 openWorldHint: true
             )
         ) { arguments in
-            let id = try Self.messageIdentifier(in: arguments)
+            let id = try Self.messageIdentifier(arguments["id"] ?? .null)
             guard let body = arguments["body"]?.stringValue,
                 !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { throw MailError.invalidArgument("body must be the text of the reply") }
@@ -521,23 +497,17 @@ extension MailService {
         }
     }
 
-    /// Returns the path of an account's archive mailbox, given the paths of all its mailboxes.
-    static func archiveMailbox(in mailboxes: [String]) -> String? {
-        // Gmail first: a Gmail account can also have a label that is named Archive.
-        ["[Gmail]/All Mail", "[Google Mail]/All Mail", "Archive"].first(where: mailboxes.contains)
-    }
-
-    private static func messageIdentifier(in arguments: [String: Value]) throws -> Envelope.Message.Identifier {
-        guard let id = arguments["id"]?.stringValue.flatMap(Envelope.Message.Identifier.init) else {
-            throw MailError.invalidArgument("id must be an identifier from mail_messages_search")
+    static func messageIdentifier(_ value: Value) throws -> Envelope.Message.Identifier {
+        guard let id = value.stringValue.flatMap(Envelope.Message.Identifier.init) else {
+            throw MailError.invalidArgument("a message identifier must be an @id from mail_messages_search")
         }
         return id
     }
 
     /// Returns the message in its home mailbox, and the paths of all the mailboxes of its account.
-    private func scriptTarget(
+    func scriptTarget(
         for id: Envelope.Message.Identifier
-    ) async throws -> (home: MailScriptTarget, mailboxes: [String]) {
+    ) async throws -> (home: MailScriptTarget, mailboxes: [MailDestination], subject: String?) {
         let (record, content, mailboxes) = try await withStore { store in
             (try await store.record(for: id), try await store.content(for: id), try await store.mailboxes())
         }
@@ -545,31 +515,27 @@ extension MailService {
             throw MailActionError.unsupportedMailbox
         }
         guard let messageID = content.messageID, !messageID.isEmpty else { throw MailActionError.unverifiable }
-        let paths = mailboxes.compactMap { MailScriptTarget.location(of: $0.url) }
-            .filter { $0.accountID == location.accountID }
-            .map(\.mailbox)
+        let paths = mailboxes.compactMap { mailbox in
+            MailScriptTarget.location(of: mailbox.url).map {
+                MailDestination(id: mailbox.id.description, accountID: $0.accountID, mailbox: $0.mailbox)
+            }
+        }.filter { $0.accountID == location.accountID }
         let home = MailScriptTarget(
             accountID: location.accountID,
             mailbox: location.mailbox,
             rowID: id.rowID,
             messageID: messageID
         )
-        return (home, paths)
+        return (home, paths, record.subject)
     }
 
     /// Runs a handler and returns what follows the line `done` in its answer.
     @discardableResult
-    private func perform(_ subroutine: NSAppleScript.Subroutine) async throws -> String {
+    func perform(_ subroutine: NSAppleScript.Subroutine) async throws -> String {
         let answer = try await scriptRunner.run(subroutine)
         if answer.hasPrefix("done\n") { return String(answer.dropFirst(5)) }
-        switch answer {
-        case "done": return ""
-        case "notFound": throw MailActionError.notFound
-        case "alreadyInTrash": throw MailActionError.alreadyInTrash
-        case "noTrash": throw MailActionError.noTrash
-        case "wrongSender": throw MailActionError.wrongSender
-        default: throw MailActionError.scriptFailed("Mail returned an unexpected answer")
-        }
+        if answer == "done" { return "" }
+        throw MailActionError(outcome: answer)
     }
 
     /// Runs a handler that saves a draft, and returns its sender and recipients.
@@ -593,14 +559,6 @@ extension MailService {
         ]
     }
 
-    private static func actionValue(_ id: Envelope.Message.Identifier, _ description: String) -> Value {
-        [
-            "@context": "https://schema.org",
-            "@type": "UpdateAction",
-            "object": .string(id.description),
-            "description": .string(description),
-        ]
-    }
 }
 
 /// A new message to save as a draft.

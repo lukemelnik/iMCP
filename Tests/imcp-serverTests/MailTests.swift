@@ -75,11 +75,13 @@ final class MailIndexTests: XCTestCase {
     private var fixture: MailFixture!
     private var service: MailService!
     private var runner: RecordingMailScriptRunner!
+    private var unsubscriber: RecordingUnsubscriber!
 
     override func setUpWithError() throws {
         fixture = try MailFixture()
         runner = RecordingMailScriptRunner()
-        service = MailService(mailDirectoryURL: fixture.root, scriptRunner: runner)
+        unsubscriber = RecordingUnsubscriber()
+        service = MailService(mailDirectoryURL: fixture.root, scriptRunner: runner, unsubscriber: unsubscriber)
     }
 
     override func tearDown() {
@@ -108,38 +110,54 @@ final class MailIndexTests: XCTestCase {
         }
     }
 
+    /// The call that moves an inbox message of the fixture.
+    private func move(_ row: Int, to mailbox: String = "Deleted Messages") -> NSAppleScript.Subroutine {
+        .init(
+            "moveMessage",
+            [
+                .string(MailFixture.accountID), .string("INBOX"), .string(String(row)),
+                .string("message-\(row)@example.com"), .string(mailbox),
+            ]
+        )
+    }
+
+    private var changes: [NSAppleScript.Subroutine] { runner.calls.filter { $0.name != "mailboxContents" } }
+
     func testActionsNameTheMessageByRowAndMessageID() async throws {
         ServiceWrites.setEnabled(true, serviceID: service.serviceID)
         defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
-        try writePlainMessage()
+        try fixture.addTrash()
+        try writePlainMessage(rowID: 1)
+        try writePlainMessage(rowID: 2)
         _ = try await call("mail_messages_mark", ["id": "V10:1:1", "isRead": false])
         _ = try await call("mail_messages_trash", ["id": "V10:1:1"])
-        _ = try await call("mail_messages_archive", ["id": "V10:1:1"])
-
-        let target: [NSAppleScript.Subroutine.Parameter] = [
-            .string(MailFixture.accountID), .string("INBOX"), .string("1"), .string("message-1@example.com"),
-        ]
-        XCTAssertEqual(
-            runner.calls,
+        _ = try await call("mail_messages_archive", ["id": "V10:1:2"])
+        let mark = NSAppleScript.Subroutine(
+            "markMessage",
             [
-                .init("markMessage", target + [.boolean(false)]),
-                .init("trashMessage", target),
-                .init("archiveMessage", target + [.string("Archive")]),
+                .string(MailFixture.accountID), .string("INBOX"), .string("1"), .string("message-1@example.com"),
+                .boolean(false),
             ]
         )
+        XCTAssertEqual(changes, [mark, move(1), move(2, to: "Archive")])
+        XCTAssertFalse(MailActionScript.source.contains("delete theMessage"))
+        XCTAssertFalse(MailActionScript.source.contains("move theMessage"))
     }
 
     func testActionsReportWhyNothingChanged() async throws {
         ServiceWrites.setEnabled(true, serviceID: service.serviceID)
         defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
         try writePlainMessage()
-        runner.answer("notFound")
-        await assertFails("mail_messages_mark", ["id": "V10:1:1", "isRead": true], with: .notFound)
-        await assertFails("mail_messages_archive", ["id": "V10:1:1"], with: .notInInbox)
-        runner.answer("alreadyInTrash")
-        await assertFails("mail_messages_trash", ["id": "V10:1:1"], with: .alreadyInTrash)
-        runner.answer("noTrash")
         await assertFails("mail_messages_trash", ["id": "V10:1:1"], with: .noTrash)
+        try fixture.addTrash()
+        runner.onMove { _ in throw MailActionError.notFound }
+        await assertFails("mail_messages_trash", ["id": "V10:1:1"], with: .notFound)
+        // The index still has the message in the inbox, but Mail already shows it in Trash.
+        runner.fill("Deleted Messages", [(1, "message-1@example.com")])
+        await assertFails("mail_messages_trash", ["id": "V10:1:1"], with: .alreadyInTrash)
+        try fixture.addMailbox(4, "%5BGmail%5D/All%20Mail")
+        await assertFails("mail_messages_archive", ["id": "V10:1:1"], with: .gmailArchive)
+        XCTAssertEqual(changes, [move(1)])
     }
 
     func testActionsSendNothingWithoutAConfirmedMessage() async throws {
@@ -194,6 +212,388 @@ final class MailIndexTests: XCTestCase {
         guard case .string(let text) = first[4] else { return XCTFail("The fifth parameter must be the text.") }
         XCTAssertTrue(text.hasPrefix("Yes.\n\nOn "), text)
         XCTAssertTrue(text.hasSuffix("Bob <bob@example.com> wrote:\n> Hello\n> Are you free?"), text)
+    }
+
+    func testBulkTrashMovesExactlyTheSelectedMessages() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try fixture.addTrash()
+        try writePlainMessage(rowID: 1)
+        try writePlainMessage(rowID: 3)
+        let preview = try await call("mail_messages_select", ["sender": "alice"]).objectValue
+        XCTAssertEqual(preview?["matchCount"], 2)
+        XCTAssertEqual(preview?["senders"], [["email": "alice@example.com", "name": .null, "count": 2]])
+        XCTAssertEqual(runner.calls, [])
+        let selection = try XCTUnwrap(preview?["selection"])
+
+        // This message matches the filters too, but arrives after the preview.
+        try fixture.insert(
+            MailFixture.Row(
+                rowID: 5,
+                mailbox: 1,
+                subject: "New",
+                sender: "alice@example.com",
+                date: MailFixture.date("2026-01-17T09:00:00Z"),
+                isRead: false
+            )
+        )
+        runner.onMove { messageID in
+            if messageID == "message-3@example.com" { throw MailActionError.notFound }
+            return [messageID]
+        }
+        let result = try await call("mail_messages_trash", ["selection": selection]).objectValue
+        XCTAssertEqual(changes, [move(3), move(1)])
+        XCTAssertEqual(result?["changed"], 1)
+        XCTAssertEqual(result?["pending"], 0)
+        XCTAssertEqual(result?["failed"], 1)
+        XCTAssertEqual(result?["unexpected"], [])
+        XCTAssertEqual(result?["failures"]?.arrayValue?.first?.objectValue?["ids"], ["V10:1:3"])
+        XCTAssertEqual(result?["selection"], .null)
+        do {
+            _ = try await call("mail_messages_trash", ["selection": selection])
+            XCTFail("A finished selection must fail.")
+        } catch {}
+    }
+
+    /// Adds messages to the inbox that a selection can find by the subject "Alert".
+    private func addAlerts(_ rows: ClosedRange<Int>) throws {
+        for row in rows {
+            try fixture.insert(
+                MailFixture.Row(
+                    rowID: Int64(row),
+                    mailbox: 1,
+                    subject: "Alert",
+                    sender: "robot@example.com",
+                    date: MailFixture.date("2026-02-01T09:00:00Z").addingTimeInterval(Double(row)),
+                    isRead: true
+                )
+            )
+            try writePlainMessage(rowID: Int64(row))
+        }
+    }
+
+    func testBulkTrashStopsAtTheFirstWrongMessage() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try fixture.addTrash()
+        try addAlerts(10 ... 15)
+        runner.fill("Deleted Messages", [(70, "old@example.com")])
+        // Mail moves the older neighbor of message 12.
+        runner.onMove { $0 == "message-12@example.com" ? ["message-11@example.com"] : [$0] }
+        let ids: Value = ["V10:1:15", "V10:1:12", "V10:1:14"]
+        let result = try await call("mail_messages_trash", ["ids": ids]).objectValue
+        XCTAssertEqual(changes, [move(15), move(12)])
+        XCTAssertEqual(result?["changed"], 1)
+        XCTAssertEqual(result?["failed"], 1)
+        XCTAssertEqual(result?["pending"], 1)
+        XCTAssertEqual(result?["unexpected"]?.arrayValue?.count, 1)
+        XCTAssertTrue(result?["description"]?.stringValue?.hasPrefix("STOPPED") == true)
+
+        // A single message reports it too, also when the right one moved as well.
+        runner.onMove { [$0, "message-13@example.com"] }
+        let single = try await call("mail_messages_trash", ["id": "V10:1:14"]).objectValue
+        XCTAssertEqual(single?["changed"], 1)
+        XCTAssertEqual(single?["unexpected"]?.arrayValue?.count, 1)
+    }
+
+    func testBulkTrashKeepsWhatIsLeftWhenMailStopsAnswering() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try fixture.addTrash()
+        try addAlerts(10 ... 13)
+        runner.onMove { messageID in
+            if messageID == "message-11@example.com" { throw MailActionError.timedOut }
+            return [messageID]
+        }
+        // Message 99 is not in the index, and does not stop the rest.
+        let ids = ["V10:1:99", "V10:1:10", "V10:1:11", "V10:1:12", "V10:1:13", "V10:1:10"].map(Value.string)
+        let first = try await call("mail_messages_trash", ["ids": .array(ids)]).objectValue
+        XCTAssertEqual(first?["changed"], 1)
+        XCTAssertEqual(first?["failed"], 2)
+        XCTAssertEqual(first?["pending"], 2)
+
+        // The move without an answer happens late, which is not a wrong message.
+        runner.fill("Deleted Messages", [(71, "message-10@example.com"), (72, "message-11@example.com")])
+        runner.onMove { [$0] }
+        let rest = try await call("mail_messages_trash", ["selection": try XCTUnwrap(first?["selection"])])
+            .objectValue
+        XCTAssertEqual(rest?["changed"], 2)
+        XCTAssertEqual(rest?["pending"], 0)
+        XCTAssertEqual(rest?["unexpected"], [])
+        XCTAssertEqual(rest?["receipt"], first?["receipt"])
+        XCTAssertEqual(changes, [move(10), move(11), move(12), move(13)])
+    }
+
+    func testTrashCountsOnlyWhatArrives() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try fixture.addTrash()
+        try addAlerts(10 ... 11)
+        runner.onMove { _ in [] }
+        let result = try await call("mail_messages_trash", ["ids": ["V10:1:10", "V10:1:11"]]).objectValue
+        XCTAssertEqual(result?["changed"], 0)
+        XCTAssertEqual(result?["failed"], 1)
+        XCTAssertEqual(result?["pending"], 1)
+        XCTAssertEqual(changes, [move(10)])
+        XCTAssertNotEqual(result?["receipt"], .null)
+    }
+
+    func testOneRequestHasALimit() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try fixture.addTrash()
+        try addAlerts(10 ... 39)
+        let first = try await call("mail_messages_select", ["subject": "alert"]).objectValue
+        XCTAssertEqual(first?["matchCount"], 25)
+        XCTAssertEqual(first?["hasMore"], true)
+        let cursor = try XCTUnwrap(first?["nextCursor"])
+        let second = try await call("mail_messages_select", ["subject": "alert", "cursor": cursor]).objectValue
+        XCTAssertEqual(second?["matchCount"], 5)
+        XCTAssertEqual(second?["hasMore"], false)
+        do {
+            _ = try await call(
+                "mail_messages_trash",
+                ["ids": .array((10 ... 35).map { .string("V10:1:\($0)") })]
+            )
+            XCTFail("A longer list must fail.")
+        } catch {}
+        XCTAssertEqual(runner.calls, [])
+    }
+
+    func testOneCallChangesMessagesAtATime() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try fixture.addTrash()
+        try writePlainMessage()
+        let selected = try await call("mail_messages_select", ["subject": "quarterly"]).objectValue
+        let selection = try XCTUnwrap(selected?["selection"])
+        service.bulkCallIsRunning.withLock { $0 = true }
+        await assertFails("mail_messages_trash", ["selection": selection], with: .busy)
+        XCTAssertEqual(runner.calls, [])
+        service.bulkCallIsRunning.withLock { $0 = false }
+        let result = try await call("mail_messages_trash", ["selection": selection]).objectValue
+        XCTAssertEqual(result?["changed"], 1)
+    }
+
+    func testBulkTrashRefusesUnclearRequests() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        for arguments: [String: Value] in [
+            [:], ["ids": []], ["ids": ["V10:1:1"], "id": "V10:1:1"], ["selection": "unknown"],
+        ] {
+            do {
+                _ = try await call("mail_messages_trash", arguments)
+                XCTFail("\(arguments) must fail.")
+            } catch {}
+        }
+        do {
+            _ = try await call("mail_messages_select", ["isRead": true])
+            XCTFail("A preview without a real filter must fail.")
+        } catch {}
+        XCTAssertEqual(runner.calls, [])
+        for path in ["[Gmail]/Trash", "Deleted Messages", "[Google Mail]/Bin"] {
+            let url = "imap://ACCOUNT/" + path.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+            XCTAssertTrue(MailService.isTrash(url), url)
+        }
+        XCTAssertFalse(MailService.isTrash("imap://ACCOUNT/INBOX"))
+        let tickets = MailTickets<Int>(lifetime: 60)
+        XCTAssertNil(tickets.take(tickets.store(1, now: .distantPast)))
+        XCTAssertEqual(tickets.read(tickets.store(2)), 2)
+    }
+
+    func testTrashReceiptShowsTheStatus() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try fixture.addTrash()
+        for rowID in [1, 2] { try writePlainMessage(rowID: Int64(rowID)) }
+        let trashed = try await call("mail_messages_trash", ["ids": ["V10:1:1", "V10:1:2"]]).objectValue
+        XCTAssertEqual(trashed?["changed"], 2)
+        let receipt = try XCTUnwrap(trashed?["receipt"])
+
+        // The server put message 2 back.
+        runner.fill("Deleted Messages", [(71, "message-1@example.com"), (72, "other@example.com")])
+        let status = try await call("mail_trash_status", ["receipt": receipt]).objectValue
+        XCTAssertEqual(status?["inTrash"], 1)
+        XCTAssertEqual(status?["notInTrash"], 1)
+        XCTAssertEqual(status?["messagesNotInTrash"], [["previousId": "V10:1:2", "subject": "Lunch plans"]])
+
+        // Without its receipt, for example after a canceled call, the move can still be found.
+        let recent = try await call("mail_trash_status").objectValue?["receipts"]?.arrayValue?.first?.objectValue
+        XCTAssertEqual(recent?["receipt"], receipt)
+        XCTAssertEqual(recent?["count"], 2)
+    }
+
+    func testCopiesOfOneMessageCountSeparately() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        try fixture.addTrash()
+        for rowID in [1, 2] {
+            try fixture.writeMessage(
+                rowID: Int64(rowID),
+                mime: "Message-ID: <same@example.com>\n\nHello",
+                indexedAs: "same@example.com"
+            )
+        }
+        let trashed = try await call("mail_messages_trash", ["ids": ["V10:1:1", "V10:1:2"]]).objectValue
+        XCTAssertEqual(trashed?["changed"], 2)
+        let receipt = try XCTUnwrap(trashed?["receipt"])
+        runner.fill("Deleted Messages", [(71, "same@example.com")])
+        let one = try await call("mail_trash_status", ["receipt": receipt]).objectValue
+        XCTAssertEqual(one?["inTrash"], 1)
+        XCTAssertEqual(one?["notInTrash"], 1)
+    }
+
+    func testUnsubscribeChecksWhereAHostLeads() {
+        for host in [
+            "127.0.0.1", "127.0.0.0x1", "localhost", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1",
+            "100.64.0.1", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.1",
+        ] {
+            XCTAssertThrowsError(try HTTPMailUnsubscriber.checkIsPublic(host: host), host)
+        }
+        for host in ["93.184.216.34", "172.32.0.1", "2606:2800:220:1::1"] {
+            XCTAssertNoThrow(try HTTPMailUnsubscriber.checkIsPublic(host: host), host)
+        }
+    }
+
+    func testSearchLeavesOutTrashUnlessAsked() async throws {
+        try fixture.addTrash()
+        try fixture.insert(
+            MailFixture.Row(
+                rowID: 5,
+                mailbox: 3,
+                subject: "Budget trash",
+                sender: "alice@example.com",
+                date: MailFixture.date("2026-01-17T09:00:00Z"),
+                isRead: true
+            )
+        )
+        let live = try await call("mail_messages_search", ["sender": "alice"])
+        XCTAssertEqual(rowIDs(live), [3, 1])
+        XCTAssertEqual(live.objectValue?["matchCount"], 2)
+        let all = try await call("mail_messages_search", ["sender": "alice", "includeTrash": true, "limit": 1])
+        XCTAssertEqual(rowIDs(all), [5])
+        XCTAssertEqual(all.objectValue?["matchCount"], 3)
+        XCTAssertEqual(all.objectValue?["itemListElement"]?.arrayValue?.first?.objectValue?["isInTrash"], true)
+        let trash = try await call("mail_messages_search", ["mailbox": "V10:3"])
+        XCTAssertEqual(rowIDs(trash), [5])
+        let selected = try await call("mail_messages_select", ["sender": "alice"])
+        XCTAssertEqual(selected.objectValue?["matchCount"], 2)
+    }
+
+    func testSearchAndSummaryTakeSeveralTermsAndNames() async throws {
+        try fixture.nameSender(rowID: 2, "Status Monitor")
+        let either = try await call("mail_messages_search", ["sender": "monitor", "senders": ["carol"]])
+        XCTAssertEqual(rowIDs(either), [2, 4])
+        XCTAssertEqual(
+            either.objectValue?["itemListElement"]?.arrayValue?.first?.objectValue?["sender"]?.objectValue?["name"],
+            "Status Monitor"
+        )
+        let rest = try await call(
+            "mail_messages_search",
+            ["excludeSenders": ["bob"], "excludeSubjects": ["receipt", "follow"]]
+        )
+        XCTAssertEqual(rowIDs(rest), [1])
+        do {
+            _ = try await call("mail_messages_select", ["senders": [" "]])
+            XCTFail("A blank term matches every message, so it must fail.")
+        } catch {}
+        // Ignoring any of these would select the whole mailbox.
+        for filter: [String: Value] in [["sender": " "], ["senders": []], ["excludeSender": "bob"]] {
+            do {
+                _ = try await call("mail_messages_select", filter.merging(["mailbox": "V10:1"]) { $1 })
+                XCTFail("\(filter) must fail.")
+            } catch {}
+        }
+
+        let summary = try await call("mail_messages_summary", ["limit": 1]).objectValue
+        XCTAssertEqual(summary?["matchCount"], 4)
+        XCTAssertEqual(summary?["senders"], [["email": "alice@example.com", "name": .null, "count": 2]])
+        XCTAssertEqual(summary?["fromOtherSenders"], 2)
+    }
+
+    func testMailboxesUseTheNamesThatMailKnows() async throws {
+        runner.answer(
+            "done\n\(MailFixture.accountID)\tWork\talice@example.com,al@example.com",
+            to: "accountList"
+        )
+        let result = try await call("mail_mailboxes_list")
+        let account = result.objectValue?["itemListElement"]?.arrayValue?.first?.objectValue?["account"]?.objectValue
+        XCTAssertEqual(account?["name"], "Work")
+        XCTAssertEqual(account?["emails"], ["alice@example.com", "al@example.com"])
+        _ = try await call("mail_mailboxes_list")
+        XCTAssertEqual(runner.calls.count, 1)
+    }
+
+    func testReadReturnsShortHeadersAndReadableText() async throws {
+        try fixture.writeMessage(
+            rowID: 1,
+            mime: """
+                Message-ID: <message-1@example.com>
+                From: alice@example.com
+                Subject: Offer
+                Received: from a.example.com
+                DKIM-Signature: v=1; a=rsa
+                Content-Type: text/html; charset=utf-8
+
+                <html><head><style>p{color:red}</style></head><body><div style="display: none">Preview</div>
+                <h1>Big&nbsp;offer</h1><p>Caf\u{e9} &amp; more<br>today</p><ul><li>One<li>Two</ul><script>x()</script></body></html>
+                """
+        )
+        let content = try await call("mail_messages_read", ["id": "V10:1:1"]).objectValue
+        XCTAssertEqual(content?["text"], "Big offer\n\nCaf\u{e9} & more\ntoday\n- One\n- Two")
+        XCTAssertEqual(content?["encodingFormat"], "text/plain")
+        XCTAssertEqual(content?["htmlAvailable"], true)
+        XCTAssertEqual(content?["unsubscribe"], .null)
+        let names = { (value: Value?) in value?.arrayValue?.compactMap { $0.objectValue?["name"]?.stringValue } }
+        XCTAssertEqual(names(content?["headers"]), ["From", "Subject"])
+        let all = try await call("mail_messages_read", ["id": "V10:1:1", "headers": "all"]).objectValue
+        XCTAssertEqual(names(all?["headers"])?.contains("DKIM-Signature"), true)
+
+        // Deep nesting must not exhaust the stack.
+        XCTAssertNoThrow(MailHTML.text(from: String(repeating: "<div>", count: 20000) + "x"))
+    }
+
+    func testUnsubscribeContactsTheSenderOnlyForOneClick() async throws {
+        ServiceWrites.setEnabled(true, serviceID: service.serviceID)
+        defer { ServiceWrites.setEnabled(false, serviceID: service.serviceID) }
+        func write(_ headers: String) throws {
+            try fixture.writeMessage(rowID: 1, mime: "Message-ID: <message-1@example.com>\n\(headers)\n\nHello")
+        }
+        func status() async throws -> Value? {
+            try await call("mail_unsubscribe", ["id": "V10:1:1"]).objectValue?["status"]
+        }
+        let oneClick = "List-Unsubscribe-Post: List-Unsubscribe=One-Click"
+
+        try write("Subject: Hi")
+        var result = try await status()
+        XCTAssertEqual(result, "notOffered")
+        try write("List-Unsubscribe: <mailto:leave@example.com>, <https://example.com/u?id=1,2>")
+        result = try await status()
+        XCTAssertEqual(result, "needsUser")
+        // Links that could reach this Mac or the local network.
+        for link in [
+            "http://example.com/u", "https://localhost/u", "https://192.168.1.1/u", "https://router.local/u",
+            "https://example.com:8443/u", "https://[::1]/u", "https://me@example.com/u",
+        ] {
+            try write("List-Unsubscribe: <\(link)>\n\(oneClick)")
+            result = try await status()
+            XCTAssertEqual(result, "needsUser", link)
+        }
+        // Reading never contacts the sender.
+        try write("List-Unsubscribe: <mailto:leave@example.com>, <https://example.com/u?id=1,2>\n\(oneClick)")
+        let content = try await call("mail_messages_read", ["id": "V10:1:1"]).objectValue
+        XCTAssertEqual(
+            content?["unsubscribe"],
+            ["oneClick": true, "url": "https://example.com/u?id=1,2", "mailto": "mailto:leave@example.com"]
+        )
+        XCTAssertEqual(unsubscriber.urls, [])
+
+        result = try await status()
+        XCTAssertEqual(result, "accepted")
+        XCTAssertEqual(unsubscriber.urls.map(\.absoluteString), ["https://example.com/u?id=1,2"])
+        unsubscriber.answer(302)
+        result = try await status()
+        XCTAssertEqual(result, "refused")
     }
 
     func testDraftUsesTheRequestedSender() async throws {
@@ -260,8 +660,12 @@ final class MailIndexTests: XCTestCase {
         XCTAssertEqual(gmail?.mailbox, "[Gmail]/All Mail")
         XCTAssertNil(MailScriptTarget.location(of: "local://ACCOUNT/Outbox"))
         XCTAssertNil(MailScriptTarget.location(of: nil))
-        XCTAssertEqual(MailService.archiveMailbox(in: ["INBOX", "Archive", "[Gmail]/All Mail"]), "[Gmail]/All Mail")
-        XCTAssertNil(MailService.archiveMailbox(in: ["INBOX"]))
+        let boxes = { (paths: [String]) in
+            paths.map { MailDestination(id: $0, accountID: "A", mailbox: $0) }
+        }
+        XCTAssertEqual(MailService.trashMailbox(in: boxes(["Trash", "[Gmail]/Trash"]))?.mailbox, "[Gmail]/Trash")
+        XCTAssertEqual(MailService.trashMailbox(in: boxes(["INBOX", "Deleted Messages"]))?.mailbox, "Deleted Messages")
+        XCTAssertNil(MailService.trashMailbox(in: boxes(["INBOX", "Work/Trash"])))
     }
 
     func testActionScriptCompiles() throws {
@@ -547,8 +951,8 @@ final class MailIndexTests: XCTestCase {
 
         let result = try await call("mail_messages_read", ["id": "V10:1:1"])
         let content = try XCTUnwrap(result.objectValue)
-        XCTAssertEqual(content["text"], #"<p>The draft budget is attached.</p><img src="cid:logo">"#)
-        XCTAssertEqual(content["encodingFormat"], "text/html")
+        XCTAssertEqual(content["text"], "The draft budget is attached.")
+        XCTAssertEqual(content["encodingFormat"], "text/plain")
         XCTAssertEqual(
             content["attachment"]?.arrayValue,
             [
@@ -592,17 +996,66 @@ final class MailIndexTests: XCTestCase {
     }
 }
 
-/// Records the calls to the Mail app and sends nothing.
+/// Records the requests to unsubscribe and sends nothing.
+private final class RecordingUnsubscriber: MailUnsubscribing {
+    private let state = OSAllocatedUnfairLock(initialState: (urls: [URL](), status: 200))
+    var urls: [URL] { state.withLock { $0.urls } }
+
+    func answer(_ status: Int) { state.withLock { $0.status = status } }
+
+    func unsubscribe(at url: URL) async throws -> Int {
+        state.withLock {
+            $0.urls.append(url)
+            return $0.status
+        }
+    }
+}
+
+/// A pretend Mail app. It records the calls, keeps the contents of mailboxes, and can make Mail's mistakes.
 private final class RecordingMailScriptRunner: MailScriptRunning {
-    private let state = OSAllocatedUnfairLock(initialState: (calls: [NSAppleScript.Subroutine](), answer: "done"))
+    typealias Move = @Sendable (_ messageID: String) throws -> [String]
+    private struct State {
+        var calls: [NSAppleScript.Subroutine] = []
+        var answer = "done"
+        /// The answer to each handler that has its own; the others get `answer`.
+        var answers: [String: String] = [:]
+        var mailboxes: [String: [(rowID: Int, messageID: String)]] = [:]
+        var nextRow = 1000
+        var move: Move = { [$0] }
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
     var calls: [NSAppleScript.Subroutine] { state.withLock { $0.calls } }
 
     func answer(_ answer: String) { state.withLock { $0.answer = answer } }
+    func answer(_ answer: String, to handler: String) { state.withLock { $0.answers[handler] = answer } }
+    func fill(_ mailbox: String, _ messages: [(Int, String)]) {
+        state.withLock { $0.mailboxes[mailbox] = messages.map { ($0.0, $0.1) } }
+    }
+    /// Decides which messages arrive when a message is moved, or which error Mail reports.
+    func onMove(_ move: @escaping Move) { state.withLock { $0.move = move } }
+
+    var answersWithoutPrompt: Bool { state.withLock { $0.answers["accountList"] != nil } }
 
     func run(_ subroutine: NSAppleScript.Subroutine) async throws -> String {
-        state.withLock {
-            $0.calls.append(subroutine)
-            return $0.answer
+        try state.withLock { state in
+            state.calls.append(subroutine)
+            let texts = subroutine.parameters.compactMap { parameter -> String? in
+                if case .string(let text) = parameter { return text }
+                return nil
+            }
+            switch subroutine.name {
+            case "moveMessage":
+                for messageID in try state.move(texts[3]) {
+                    state.mailboxes[texts[4], default: []].append((state.nextRow, messageID))
+                    state.nextRow += 1
+                }
+                return "done"
+            case "mailboxContents":
+                return (["done"] + state.mailboxes[texts[1], default: []].map { "\($0.rowID) \($0.messageID)" })
+                    .joined(separator: "\n")
+            default:
+                return state.answers[subroutine.name] ?? state.answer
+            }
         }
     }
 }
@@ -738,11 +1191,31 @@ private final class MailFixture {
     /// Writes the `.emlx` file of an inbox message: a byte count, the MIME message, and a property list.
     /// - Parameter isPartial: Whether to write a `.partial.emlx` file, as Mail does
     ///   when it stores some parts of the message in separate files.
-    func writeMessage(rowID: Int64, mime: String, isPartial: Bool = false) throws {
+    ///   - messageID: A Message-ID to record in the index, in place of the fixture's own.
+    func writeMessage(rowID: Int64, mime: String, isPartial: Bool = false, indexedAs messageID: String? = nil) throws {
+        if let messageID {
+            try execute("UPDATE messages SET message_id = '\(messageID)' WHERE ROWID = \(rowID);")
+        }
         let payload = Data(mime.utf8)
         let data = Data("\(payload.count)\n".utf8) + payload + Data("\n<plist version=\"1.0\"><dict/></plist>\n".utf8)
         let name = isPartial ? "\(rowID).partial.emlx" : "\(rowID).emlx"
         try data.write(to: inbox.appendingPathComponent("Data/Messages/\(name)"))
+    }
+
+    /// Adds mailbox 3, the account's Trash.
+    func addTrash() throws {
+        try execute("INSERT INTO mailboxes VALUES (3, 'imap://\(Self.accountID)/Deleted%20Messages');")
+    }
+
+    func addMailbox(_ id: Int, _ path: String) throws {
+        try execute("INSERT INTO mailboxes VALUES (\(id), 'imap://\(Self.accountID)/\(path)');")
+    }
+
+    /// Adds the column where Mail keeps names, and names the sender of one message.
+    func nameSender(rowID: Int64, _ name: String) throws {
+        try execute(
+            "ALTER TABLE addresses ADD COLUMN comment TEXT; UPDATE addresses SET comment = '\(name)' WHERE ROWID = \(rowID);"
+        )
     }
 
     private func execute(_ sql: String) throws {

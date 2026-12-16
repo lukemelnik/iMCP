@@ -61,6 +61,8 @@
 		A50000000000000000000020 /* MailTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000010 /* MailTests.swift */; };
 		A50000000000000000000021 /* ../../App/Services/Mail.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000011 /* ../../App/Services/Mail.swift */; };
 		A50000000000000000000023 /* ../../App/Services/MailActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000013 /* ../../App/Services/MailActions.swift */; };
+		A50000000000000000000043 /* ../../App/Services/MailBulk.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000033 /* ../../App/Services/MailBulk.swift */; };
+		A50000000000000000000063 /* ../../App/Services/MailReading.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000053 /* ../../App/Services/MailReading.swift */; };
 		A50000000000000000000022 /* ../../App/Extensions/Foundation+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000012 /* ../../App/Extensions/Foundation+Extensions.swift */; };
 		A50000000000000000000030 /* Envelope in Frameworks */ = {isa = PBXBuildFile; productRef = A50000000000000000000040 /* Envelope */; };
 		4D5347000000000000000023 /* MessagesFetchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D5347000000000000000013 /* MessagesFetchTests.swift */; };
@@ -219,6 +221,8 @@
 		A50000000000000000000010 /* MailTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailTests.swift; sourceTree = "<group>"; };
 		A50000000000000000000011 /* ../../App/Services/Mail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../App/Services/Mail.swift; sourceTree = "<group>"; };
 		A50000000000000000000013 /* ../../App/Services/MailActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../App/Services/MailActions.swift; sourceTree = "<group>"; };
+		A50000000000000000000033 /* ../../App/Services/MailBulk.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../App/Services/MailBulk.swift; sourceTree = "<group>"; };
+		A50000000000000000000053 /* ../../App/Services/MailReading.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../App/Services/MailReading.swift; sourceTree = "<group>"; };
 		A50000000000000000000012 /* ../../App/Extensions/Foundation+Extensions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../../App/Extensions/Foundation+Extensions.swift"; sourceTree = "<group>"; };
 		4D5347000000000000000013 /* MessagesFetchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessagesFetchTests.swift; sourceTree = "<group>"; };
 		4D5347000000000000000011 /* ../../App/Services/Messages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../App/Services/Messages.swift; sourceTree = "<group>"; };
@@ -450,6 +454,8 @@
 				A50000000000000000000010 /* MailTests.swift */,
 				A50000000000000000000011 /* ../../App/Services/Mail.swift */,
 				A50000000000000000000013 /* ../../App/Services/MailActions.swift */,
+				A50000000000000000000033 /* ../../App/Services/MailBulk.swift */,
+				A50000000000000000000053 /* ../../App/Services/MailReading.swift */,
 				D2E000000000000000000010 /* NotesInlineTests.swift */,
 				D2E000000000000000000011 /* ../../App/Services/NotesInline.swift */,
 				D1E000000000000000000010 /* NotesTests.swift */,
@@ -850,6 +856,8 @@
 				A50000000000000000000020 /* MailTests.swift in Sources */,
 				A50000000000000000000021 /* ../../App/Services/Mail.swift in Sources */,
 				A50000000000000000000023 /* ../../App/Services/MailActions.swift in Sources */,
+				A50000000000000000000043 /* ../../App/Services/MailBulk.swift in Sources */,
+				A50000000000000000000063 /* ../../App/Services/MailReading.swift in Sources */,
 				D2E000000000000000000020 /* NotesInlineTests.swift in Sources */,
 				D2E000000000000000000021 /* ../../App/Services/NotesInline.swift in Sources */,
 				D1E000000000000000000020 /* NotesTests.swift in Sources */,
@@ -1452,7 +1460,7 @@
 			repositoryURL = "https://github.com/lukemelnik/Envelope";
 			requirement = {
 				kind = revision;
-				revision = 7d3ad521ca6f2fe08367cccc99dc47b951f23be7;
+				revision = 393c60cdbc13411a99d23f1a667ae8e96d0eebc4;
 			};
 		};
 		26120478122FBFCB2B073DE5 /* XCRemoteSwiftPackageReference "Sparkle" */ = {

@@ -1,7 +1,9 @@
 import AppKit
 import Foundation
 import Envelope
+import JSONSchema
 import OSLog
+import OrderedCollections
 
 private let log = Logger.service("mail")
 private let defaultMailDirectoryURL = FileManager.userHomeDirectoryURL.appendingPathComponent("Library/Mail")
@@ -10,6 +12,63 @@ private let defaultLimit = 30
 private let maximumLimit = 100
 private let defaultAttachmentMaxBytes = 25 * 1024 * 1024
 private let maxAttachmentMaxBytes = 100 * 1024 * 1024
+
+/// The filters that search, summary and selection share.
+let mailFilterProperties: OrderedDictionary<String, JSONSchema> = [
+    "sender": .string(description: "Substring of the sender's address or name"),
+    "senders": .array(
+        description: "More sender substrings; a message matches if any of them, or sender, matches",
+        items: .string()
+    ),
+    "excludeSenders": .array(
+        description: "Leave out messages whose sender address or name contains any of these",
+        items: .string()
+    ),
+    "recipient": .string(description: "Substring of any To, Cc or Bcc address"),
+    "subject": .string(description: "Subject substring"),
+    "subjects": .array(
+        description: "More subject substrings; a message matches if any of them, or subject, matches",
+        items: .string()
+    ),
+    "excludeSubjects": .array(
+        description: "Leave out messages whose subject contains any of these",
+        items: .string()
+    ),
+    "mailbox": .string(
+        description:
+            "The @id string from mail_mailboxes_list, for example \"V10:12\". Do not use the url field."
+    ),
+    "start": .string(
+        description:
+            "Start of the date range (inclusive). If timezone is omitted, local time is assumed. Date-only uses local midnight.",
+        format: .dateTime
+    ),
+    "end": .string(
+        description:
+            "End of the date range (exclusive). If timezone is omitted, local time is assumed. A date-only value includes that whole local day.",
+        format: .dateTime
+    ),
+    "isRead": .boolean(description: "If true, fetch read messages; if false, unread; if omitted, fetch all"),
+]
+
+/// The ways to name messages that the tools for changes share.
+let mailTargetProperties: OrderedDictionary<String, JSONSchema> = [
+    "id": .string(description: "Message identifier from mail_messages_search"),
+    "ids": .array(
+        description: "Up to \(maximumBulkMessages) message identifiers from mail_messages_search",
+        items: .string()
+    ),
+    "selection": .string(description: "The selection from mail_messages_select, or from an unfinished call"),
+]
+let targetGuidance =
+    "Pass one of: id for one message, ids for a list, or selection from mail_messages_select for everything that matches filters. For a list or a selection, one failure does not stop the rest; if the result has pending messages, call again with only the returned selection until none are pending. Make one call at a time."
+
+private let includeTrashProperty: OrderedDictionary<String, JSONSchema> = [
+    "includeTrash": .boolean(
+        description: "true to include messages in Trash. Not needed when mailbox is a Trash mailbox.",
+        default: false
+    )
+]
 
 final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
     static let shared = MailService()
@@ -24,13 +83,34 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
     /// Sends changes to the Mail app.
     let scriptRunner: any MailScriptRunning
 
+    /// The messages that `mail_messages_select` found, until another tool changes them.
+    let selections = MailTickets<MailSelection>(lifetime: 60 * 60)
+
+    /// What `mail_messages_trash` moved, to check on later.
+    let receipts = MailTickets<[TrashedMail]>(lifetime: 24 * 60 * 60)
+
+    /// Whether a call is changing messages in Mail now.
+    let bulkCallIsRunning = OSAllocatedUnfairLock(initialState: false)
+
+    /// Sends one-click unsubscribe requests.
+    let unsubscriber: any MailUnsubscribing
+
+    /// The accounts as the Mail app names them, by identifier in lowercase, after the first time that it answers.
+    private let scriptAccounts = OSAllocatedUnfairLock<[String: (name: String, emails: [String])]>(initialState: [:])
+
     /// Creates a service for a Mail folder.
     /// - Parameters:
     ///   - mailDirectoryURL: The Mail folder to read when no folder is bookmarked.
     ///     The default is `~/Library/Mail`.
     ///   - scriptRunner: Sends changes to the Mail app.
-    init(mailDirectoryURL: URL? = nil, scriptRunner: any MailScriptRunning = AppleMailScriptRunner()) {
+    ///   - unsubscriber: Sends one-click unsubscribe requests.
+    init(
+        mailDirectoryURL: URL? = nil,
+        scriptRunner: any MailScriptRunning = AppleMailScriptRunner(),
+        unsubscriber: any MailUnsubscribing = HTTPMailUnsubscriber()
+    ) {
         self.scriptRunner = scriptRunner
+        self.unsubscriber = unsubscriber
         self.mailDirectoryURL = mailDirectoryURL ?? defaultMailDirectoryURL
     }
 
@@ -76,13 +156,13 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
         }
     }
 
-    var tools: [Tool] { return messageTools + actionTools }
+    var tools: [Tool] { return messageTools + bulkTools + unsubscribeTools + actionTools }
 
     @ToolBuilder private var messageTools: [Tool] {
         Tool(
             name: "mail_mailboxes_list",
             description:
-                "List mailboxes in the local Mail index. Use each @id as the mailbox search filter. Account email is included when available. Requires folder access.",
+                "List mailboxes in the local Mail index. Use each @id as the mailbox search filter. Includes the account's name and addresses when available. Requires folder access.",
             inputSchema: .object(
                 properties: [:],
                 additionalProperties: false
@@ -94,57 +174,34 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
             )
         ) { _ in
             let mailboxes = try await self.withStore { store in try await store.mailboxes() }
+            let accounts = await self.accountNames()
 
             log.debug("Successfully listed \(mailboxes.count) mailboxes")
             return [
                 "@context": "https://schema.org",
                 "@type": "ItemList",
-                "itemListElement": Value.array(mailboxes.map(\.value)),
+                "itemListElement": Value.array(mailboxes.map { $0.value(accounts: accounts) }),
             ]
         }
 
         Tool(
             name: "mail_messages_search",
             description:
-                "Search local sender, recipient and subject metadata. Filters combine with AND; newest first. To get the next page, pass nextCursor as cursor with the same filters. Does not search bodies or download messages. Sync status is unknown; empty results do not prove the server mailbox is empty.",
+                "Search local sender, recipient and subject metadata. Different filters combine with AND; newest first. Leaves out messages in Trash unless includeTrash is true or mailbox is a Trash mailbox. Returns matchCount, the total number of matches; to see who sent them, use mail_messages_summary. To get the next page, pass nextCursor as cursor with the same filters. Does not search bodies or download messages. Sync status is unknown; empty results do not prove the server mailbox is empty.",
             inputSchema: .object(
-                properties: [
-                    "sender": .string(
-                        description: "Sender address substring"
-                    ),
-                    "recipient": .string(
-                        description: "Substring of any To, Cc or Bcc address"
-                    ),
-                    "subject": .string(
-                        description: "Subject substring"
-                    ),
-                    "mailbox": .string(
-                        description:
-                            "The @id string from mail_mailboxes_list, for example \"V10:12\". Do not use the url field."
-                    ),
-                    "start": .string(
-                        description:
-                            "Start of the date range (inclusive). If timezone is omitted, local time is assumed. Date-only uses local midnight.",
-                        format: .dateTime
-                    ),
-                    "end": .string(
-                        description:
-                            "End of the date range (exclusive). If timezone is omitted, local time is assumed. A date-only value includes that whole local day.",
-                        format: .dateTime
-                    ),
-                    "isRead": .boolean(
-                        description: "If true, fetch read messages; if false, unread; if omitted, fetch all"
-                    ),
-                    "limit": .integer(
-                        description: "Maximum messages to return",
-                        default: .int(defaultLimit),
-                        minimum: 1,
-                        maximum: maximumLimit
-                    ),
-                    "cursor": .string(
-                        description: "The nextCursor value from a previous search with the same filters"
-                    ),
-                ],
+                properties: mailFilterProperties.merging(includeTrashProperty) { $1 }.merging(
+                    [
+                        "limit": .integer(
+                            description: "Maximum messages to return",
+                            default: .int(defaultLimit),
+                            minimum: 1,
+                            maximum: maximumLimit
+                        ),
+                        "cursor": .string(
+                            description: "The nextCursor value from a previous search with the same filters"
+                        ),
+                    ]
+                ) { $1 },
                 additionalProperties: false
             ),
             annotations: .init(
@@ -155,56 +212,56 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
         ) { arguments in
             log.debug("Starting mail search with arguments: \(arguments)")
 
-            var request = Envelope.Message.FetchRequest()
-            request.sender = try self.argument("sender", in: arguments, as: \.stringValue)
-            request.recipient = try self.argument("recipient", in: arguments, as: \.stringValue)
-            request.subject = try self.argument("subject", in: arguments, as: \.stringValue)
-            if let mailbox = arguments["mailbox"], !mailbox.isNull {
-                request.mailboxID = try self.mailboxID(from: mailbox)
-            }
-            if let start = try self.argument("start", in: arguments, as: \.stringValue) {
-                guard let parsed = ISO8601DateFormatter.parsedLenientISO8601Date(fromISO8601String: start) else {
-                    throw MailError.invalidArgument("start must be an ISO 8601 date")
-                }
-                request.startDate = Calendar.current.normalizedStartDate(
-                    from: parsed.date,
-                    isDateOnly: parsed.isDateOnly
-                )
-            }
-            if let end = try self.argument("end", in: arguments, as: \.stringValue) {
-                guard let parsed = ISO8601DateFormatter.parsedLenientISO8601Date(fromISO8601String: end) else {
-                    throw MailError.invalidArgument("end must be an ISO 8601 date")
-                }
-                request.endDate = Calendar.current.normalizedEndDate(
-                    from: parsed.date,
-                    isDateOnly: parsed.isDateOnly
-                )
-            }
-            request.isRead = try self.argument("isRead", in: arguments, as: \.boolValue)
+            var request = try self.searchRequest(arguments)
             request.limit = try self.argument("limit", in: arguments, as: \.intValue) ?? defaultLimit
-            if let cursor = try self.argument("cursor", in: arguments, as: \.stringValue) {
-                guard let parsed = Envelope.Message.FetchRequest.Cursor(cursor) else {
-                    throw MailError.invalidArgument("cursor must be a nextCursor value from mail_messages_search")
-                }
-                request.cursor = parsed
+            let includesTrash = try self.argument("includeTrash", in: arguments, as: \.boolValue) ?? false
+            return try await self.search(request, includesTrash: includesTrash) { snapshot, request in
+                let result = try snapshot.search(request)
+                return result.value(matchCount: try Self.unlessTimedOut { try snapshot.count(request) })
             }
+        }
 
-            let fetchRequest = request
-            return try await self.withStore { store in
-                do {
-                    return try await store.search(fetchRequest).value
-                } catch Envelope.MailError.queryTimedOut {
-                    // After Mail has been idle, the first search can spend its time limit
-                    // reading the index from disk; one retry finds those pages cached.
-                    return try await store.search(fetchRequest).value
-                }
+        Tool(
+            name: "mail_messages_summary",
+            description:
+                "Count the messages that match filters, in total and by sender, without listing them. Use it to find what fills a mailbox. Leaves out messages in Trash unless includeTrash is true or mailbox is a Trash mailbox.",
+            inputSchema: .object(
+                properties: mailFilterProperties.merging(includeTrashProperty) { $1 }.merging(
+                    [
+                        "limit": .integer(
+                            description: "Maximum senders to return, those with the most messages first",
+                            default: 50,
+                            minimum: 1,
+                            maximum: 200
+                        )
+                    ]
+                ) { $1 },
+                additionalProperties: false
+            ),
+            annotations: .init(title: "Summarize Mail", readOnlyHint: true, openWorldHint: false)
+        ) { arguments in
+            let limit = try self.argument("limit", in: arguments, as: \.intValue) ?? 50
+            guard (1 ... 200).contains(limit) else { throw MailError.invalidArgument("limit must be 1 through 200") }
+            let includesTrash = try self.argument("includeTrash", in: arguments, as: \.boolValue) ?? false
+            return try await self.search(try self.searchRequest(arguments), includesTrash: includesTrash) {
+                snapshot,
+                request in
+                let count = try snapshot.count(request)
+                let senders = try snapshot.senderCounts(request, limit: limit)
+                return [
+                    "matchCount": .int(count),
+                    "senders": .array(
+                        senders.map { Self.senderValue(email: $0.address, name: $0.name, count: $0.count) }
+                    ),
+                    "fromOtherSenders": .int(count - senders.reduce(0) { $0 + $1.count }),
+                ]
             }
         }
 
         Tool(
             name: "mail_messages_read",
             description:
-                "Read local MIME content by a returned message identifier. Returns the plain-text body when there is one; if htmlAvailable is true, read again with format \"html\" to get the HTML version, for example when the text only says to view the email in HTML. HTML is returned as labeled data; remote content is never loaded. Attachments are listed without their content; read one with mail_attachment_read and its @id.",
+                "Read local MIME content by a returned message identifier. Returns the plain-text body, or text made from the HTML when there is no plain text. Returns the main headers; pass headers \"all\" for the rest. unsubscribe says how to leave a mailing list; mail_unsubscribe does it. If htmlAvailable is true, read again with format \"html\" to get the HTML version, for example when the text only says to view the email in HTML. HTML is returned as labeled data; remote content is never loaded. Attachments are listed without their content; read one with mail_attachment_read and its @id.",
             inputSchema: .object(
                 properties: [
                     "id": .string(
@@ -214,6 +271,12 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
                         description: "Which body to return: text (default) or html",
                         default: .string("text"),
                         enum: [.string("text"), .string("html")]
+                    ),
+                    "headers": .string(
+                        description:
+                            "main (default) for From, To, Cc, Reply-To, Date and Subject, or all, which can be longer than the message",
+                        default: .string("main"),
+                        enum: [.string("main"), .string("all")]
                     ),
                 ],
                 required: ["id"],
@@ -234,6 +297,10 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
             guard ["text", "html"].contains(format) else {
                 throw MailError.invalidArgument("format must be text or html")
             }
+            let headers = try self.argument("headers", in: arguments, as: \.stringValue) ?? "main"
+            guard ["main", "all"].contains(headers) else {
+                throw MailError.invalidArgument("headers must be main or all")
+            }
 
             // The store closes its database connection before it reads the message file.
             let content = try await self.withStore { store in
@@ -241,7 +308,7 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
                     try Envelope.Content(emlx: file.data, expectedMessageID: file.message.messageID)
                 }
             }
-            return try content.value(for: identifier, prefersHTML: format == "html")
+            return try content.value(for: identifier, prefersHTML: format == "html", allHeaders: headers == "all")
         }
 
         Tool(
@@ -339,8 +406,137 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
         }
     }
 
+    /// Returns a search request with the filters that the search and preview tools share.
+    func searchRequest(_ arguments: [String: Value]) throws -> Envelope.Message.FetchRequest {
+        // A misspelled filter must not be ignored, because the rest would match more than the caller meant.
+        let known = Set(mailFilterProperties.keys).union(["limit", "cursor", "includeTrash"])
+        if let unknown = arguments.keys.filter({ !known.contains($0) }).min() {
+            throw MailError.invalidArgument("there is no filter named \(unknown)")
+        }
+        var request = Envelope.Message.FetchRequest()
+        request.sender = try term("sender", in: arguments)
+        request.otherSenders = try terms("senders", in: arguments)
+        request.excludedSenders = try terms("excludeSenders", in: arguments)
+        request.recipient = try term("recipient", in: arguments)
+        request.subject = try term("subject", in: arguments)
+        request.otherSubjects = try terms("subjects", in: arguments)
+        request.excludedSubjects = try terms("excludeSubjects", in: arguments)
+        if let mailbox = arguments["mailbox"], !mailbox.isNull {
+            request.mailboxID = try mailboxID(from: mailbox)
+        }
+        if let start = try argument("start", in: arguments, as: \.stringValue) {
+            guard let parsed = ISO8601DateFormatter.parsedLenientISO8601Date(fromISO8601String: start) else {
+                throw MailError.invalidArgument("start must be an ISO 8601 date")
+            }
+            request.startDate = Calendar.current.normalizedStartDate(
+                from: parsed.date,
+                isDateOnly: parsed.isDateOnly
+            )
+        }
+        if let end = try argument("end", in: arguments, as: \.stringValue) {
+            guard let parsed = ISO8601DateFormatter.parsedLenientISO8601Date(fromISO8601String: end) else {
+                throw MailError.invalidArgument("end must be an ISO 8601 date")
+            }
+            request.endDate = Calendar.current.normalizedEndDate(
+                from: parsed.date,
+                isDateOnly: parsed.isDateOnly
+            )
+        }
+        request.isRead = try argument("isRead", in: arguments, as: \.boolValue)
+        if let cursor = try argument("cursor", in: arguments, as: \.stringValue) {
+            guard let parsed = Envelope.Message.FetchRequest.Cursor(cursor) else {
+                throw MailError.invalidArgument("cursor must be a nextCursor value from an earlier result")
+            }
+            request.cursor = parsed
+        }
+        return request
+    }
+
+    /// Returns a filter's text, or `nil` if it is missing.
+    ///
+    /// A blank filter is an error: ignoring it would match more than the caller meant.
+    private func term(_ name: String, in arguments: [String: Value]) throws -> String? {
+        guard let term = try argument(name, in: arguments, as: \.stringValue) else { return nil }
+        guard !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw MailError.invalidArgument("\(name) must not be blank; leave it out instead")
+        }
+        return term
+    }
+
+    private func terms(_ name: String, in arguments: [String: Value]) throws -> [String] {
+        guard let values = try argument(name, in: arguments, as: \.arrayValue) else { return [] }
+        guard (1 ... 50).contains(values.count) else {
+            throw MailError.invalidArgument("\(name) must have 1 to 50 values; leave it out instead of passing none")
+        }
+        return try values.map {
+            guard let term = $0.stringValue, !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw MailError.invalidArgument("\(name) must be a list of text that is not blank")
+            }
+            return term
+        }
+    }
+
+    /// Runs queries for a request in one snapshot, without the messages in Trash unless they are asked for.
+    private func search(
+        _ request: Envelope.Message.FetchRequest,
+        includesTrash: Bool,
+        _ body: @escaping @Sendable (Envelope.Store.Snapshot, Envelope.Message.FetchRequest) throws -> Value
+    ) async throws -> Value {
+        try await retryingSearch { store in
+            try await store.withSnapshot { snapshot in
+                var request = request
+                if !includesTrash, request.mailboxID == nil {
+                    request.homeMailboxIDs = Set(
+                        try snapshot.mailboxes().filter { !Self.isTrash($0.url) }.map(\.id)
+                    )
+                }
+                return try body(snapshot, request)
+            }
+        }
+    }
+
+    /// Runs a search, and runs it once more if it hits the time limit.
+    func retryingSearch<T>(_ body: (Envelope.Store) async throws -> T) async throws -> T {
+        try await withStore { store in
+            do {
+                return try await body(store)
+            } catch Envelope.MailError.queryTimedOut {
+                // After Mail has been idle, the first search can spend its time limit
+                // reading the index from disk; one retry finds those pages cached.
+                return try await body(store)
+            }
+        }
+    }
+
+    private static func unlessTimedOut<T>(_ body: () throws -> T) throws -> T? {
+        do {
+            return try body()
+        } catch Envelope.MailError.queryTimedOut {
+            return nil
+        }
+    }
+
+    /// Returns the accounts as the Mail app names them, by identifier in lowercase.
+    ///
+    /// The store does not record them for every account.
+    /// A list must not open Mail or ask for permission, so this returns nothing unless Mail can answer at once.
+    private func accountNames() async -> [String: (name: String, emails: [String])] {
+        let known = scriptAccounts.withLock { $0 }
+        guard known.isEmpty, scriptRunner.answersWithoutPrompt else { return known }
+        guard let answer = try? await perform(MailActionScript.accounts) else { return [:] }
+        var accounts: [String: (name: String, emails: [String])] = [:]
+        for line in answer.split(separator: "\n") {
+            let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 3 else { continue }
+            accounts[parts[0].lowercased()] = (parts[1], parts[2].split(separator: ",").map(String.init))
+        }
+        let result = accounts
+        scriptAccounts.withLock { $0 = result }
+        return result
+    }
+
     /// Returns an optional argument, or throws if it is present with the wrong type.
-    private func argument<T>(
+    func argument<T>(
         _ name: String,
         in arguments: [String: Value],
         as transform: (Value) -> T?
@@ -387,7 +583,12 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
             if let current, current.root == root {
                 return current
             }
-            let store = Envelope.Store(root: root)
+            // The default limit of 100 ms is too short to count a large index while the Mac is busy.
+            let limits = try? Envelope.Store.Configuration(
+                queryTimeLimit: .milliseconds(500),
+                snapshotTimeLimit: .seconds(2)
+            )
+            let store = Envelope.Store(root: root, configuration: limits ?? .default)
             current = store
             return store
         }
@@ -567,23 +768,25 @@ struct MailToolError: LocalizedError, CustomStringConvertible {
     }
 }
 
-extension Envelope.Account {
-    var value: Value {
-        [
-            "@id": .string(id),
-            "email": email.map(Value.string) ?? .null,
-        ]
-    }
-}
-
 extension Envelope.Mailbox {
     /// The mailbox as a JSON object for tool output.
-    var value: Value {
-        [
+    /// - Parameter accounts: The accounts as the Mail app names them, by identifier in lowercase.
+    func value(accounts: [String: (name: String, emails: [String])]) -> Value {
+        let owner: Value =
+            account.map { account in
+                let named = accounts[account.id.lowercased()]
+                return [
+                    "@id": .string(account.id),
+                    "name": named.map { .string($0.name) } ?? .null,
+                    "email": (account.email ?? named?.emails.first).map(Value.string) ?? .null,
+                    "emails": .array((named?.emails ?? account.email.map { [$0] } ?? []).map(Value.string)),
+                ]
+            } ?? .null
+        return [
             "@id": .string(id.description),
             "name": name.map(Value.string) ?? .null,
             "url": url.map(Value.string) ?? .null,
-            "account": account?.value ?? .null,
+            "account": owner,
         ]
     }
 }
@@ -597,8 +800,10 @@ extension Envelope.Message {
             "mailbox": .string("\(id.store):\(id.mailboxID)"),
             "subject": subject.map(Value.string) ?? .null,
             "sender": [
-                "email": sender.map(Value.string) ?? .null
+                "email": sender.map(Value.string) ?? .null,
+                "name": senderName.map(Value.string) ?? .null,
             ],
+            "isInTrash": .bool(MailService.isTrash(mailboxURL)),
             "dateReceived": .string(date.formatted(.iso8601)),
             "isRead": .bool(isRead),
         ]
@@ -608,8 +813,11 @@ extension Envelope.Message {
 extension Envelope.Content {
     /// The content as a JSON object for tool output.
     /// - Parameter prefersHTML: Whether to return the HTML body instead of the plain-text one.
+    /// - Parameter allHeaders: Whether to return every header instead of the main ones.
     /// - Throws: ``MailError/invalidArgument(_:)`` when HTML is requested and the message has none.
-    func value(for identifier: Envelope.Message.Identifier, prefersHTML: Bool = false) throws -> Value {
+    func value(for identifier: Envelope.Message.Identifier, prefersHTML: Bool = false, allHeaders: Bool = false) throws
+        -> Value
+    {
         let text: String
         let format: String
         if prefersHTML {
@@ -617,9 +825,14 @@ extension Envelope.Content {
                 throw MailError.invalidArgument("the message has no HTML body; read it with format text")
             }
             (text, format) = (html, "text/html")
+        } else if mediaType == "text/html", let converted = MailHTML.text(from: body) {
+            (text, format) = (converted, "text/plain")
         } else {
             (text, format) = (body, mediaType)
         }
+        let mainHeaders = ["from", "to", "cc", "reply-to", "date", "subject"]
+        let headers = allHeaders ? headers : headers.filter { mainHeaders.contains($0.name.lowercased()) }
+        let unsubscribe = MailUnsubscribeOptions(headers: self.headers.map { ($0.name, $0.value) })
         return [
             "@context": "https://schema.org",
             "@type": "EmailMessage",
@@ -628,6 +841,7 @@ extension Envelope.Content {
             "text": .string(text),
             "encodingFormat": .string(format),
             "htmlAvailable": .bool(html != nil),
+            "unsubscribe": unsubscribe?.value ?? .null,
             "attachment": .array(
                 attachments.enumerated().map { index, attachment in
                     attachment.value(id: MailService.attachmentID(message: identifier, index: index))
@@ -667,8 +881,13 @@ extension Envelope.Content.Attachment {
 }
 
 extension Envelope.Store.SearchResult {
-    var value: Value {
-        Self.pageValue(records: records, nextCursor: nextCursor, indexedMessageCount: indexedMessageCount)
+    /// - Parameter matchCount: The total number of matches, or `nil` if counting passed the time limit.
+    func value(matchCount: Int?) -> Value {
+        var page =
+            Self.pageValue(records: records, nextCursor: nextCursor, indexedMessageCount: indexedMessageCount)
+            .objectValue ?? [:]
+        page["matchCount"] = matchCount.map(Value.int) ?? .null
+        return .object(page)
     }
 
     /// Returns the value of one page of search results.

@@ -491,22 +491,59 @@ pass it as `cursor` with the same filters to get the next page.
 A cursor names the last message of a page,
 so mail that arrives between requests does not shift later pages.
 
-Search matches sender and subject metadata only.
+Search matches sender, recipient and subject metadata only. Body search is not available.
+A sender term matches the address or the name.
+`senders` and `subjects` take several terms, and `excludeSenders` and `excludeSubjects` leave messages out.
+Results leave out Trash unless you ask for it, and `matchCount` is the total.
+`mail_messages_summary` counts the matches by sender without listing them.
+
 `mail_messages_read` can read the local content of a returned message.
+It returns the main headers unless you ask for all of them,
+and turns a message that has only HTML into readable text.
 It lists attachments without their content,
 and `mail_attachment_read` returns the file of one attachment.
 When Mail stores a message's attachments or inline images in separate files,
 the message file keeps the text, and each of those attachments has
 `isStoredSeparately` set to `true`.
-Body search is not available, and these tools do not download messages.
+These tools do not download messages.
+
+`mail_mailboxes_list` includes the account's name and addresses
+when Mail is open and you have already allowed iMCP to control it.
 
 With **Allow tools that make changes** on,
-`mail_messages_mark`, `mail_messages_archive` and `mail_messages_trash` change a message through the Mail app.
+`mail_messages_mark`, `mail_messages_archive` and `mail_messages_trash`
+change messages through the Mail app.
 macOS asks you to let iMCP control Mail the first time.
-iMCP checks the message's Message-ID before it changes anything,
+iMCP checks each message's Message-ID before it changes anything,
 and never deletes a message permanently.
-Gmail can take a few minutes to confirm a move to Trash, so search again to check it.
+It finds each message by its identifier and changes one at a time,
+because Mail's own delete and move commands can change a neighboring message while mail syncs.
 If Mail does not answer in time, the change may still happen later.
+
+Each of these tools takes one `id`, a list of `ids`, or a `selection`.
+`mail_messages_select` takes the search filters and returns the count, the senders, a sample and a `selection`
+that names exactly those messages, so mail that arrives later is never included.
+A selection holds up to 25 messages and lasts an hour, or until iMCP quits.
+If more match, select again with `nextCursor` as `cursor` for the older ones.
+A blank or unknown filter is an error, so a mistake never widens a selection.
+Each call works for about 45 seconds and reports how many messages it changed, how many failed and how many are left;
+pass the same selection again to continue.
+
+After each move, iMCP looks at the mailbox that the message went to.
+It counts the message only when Mail shows it there,
+and it stops and lists the `unexpected` messages if any other message arrived.
+Move those back in Mail if you did not move them yourself.
+Archiving is not available for Gmail accounts.
+
+A move to Trash returns a `receipt`, which lasts a day, or until iMCP quits.
+`mail_trash_status` checks whether those messages are still in Trash,
+because Gmail can take a few minutes to confirm a move, and can undo it.
+Without a receipt, it lists the recent ones.
+
+`mail_unsubscribe` asks the sender's server to take you off its list,
+and only if the message supports one-click unsubscribe (RFC 8058).
+Otherwise it contacts nobody and returns the link.
+Reading or trashing a message never contacts the sender.
 
 `mail_draft` saves a new message in Drafts,
 and `mail_reply_draft` saves a reply in the same thread, with the original quoted below.

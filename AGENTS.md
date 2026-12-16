@@ -13,6 +13,10 @@ This is the owner's fork of [mattt/iMCP](https://github.com/mattt/iMCP) (`upstre
   automatic update checks off in `App/Info.plist`, the `Makefile` and this file.
 - Write feature work so it could go upstream later. Don't send pull requests to mattt until the owner decides to.
 
+## Backlog
+
+`BACKLOG.md` lists known gaps that nobody has picked up. This repo is public: keep personal details out of it.
+
 ## Commands
 
 ```sh
